@@ -25,6 +25,10 @@ public final class CoreAudioManager {
     public var isUserSwitchingInput = false
     public var onDevicesChanged: (() -> Void)?
     public var onInputHijackPrevented: ((String, String) -> Void)?
+    public var onSPLVolumePinRestored: (() -> Void)?
+
+    private var splPinnedDeviceID: AudioObjectID = 0
+    private var splPinListenerBlock: AudioObjectPropertyListenerBlock?
 
     public init() {}
 
@@ -428,6 +432,49 @@ public final class CoreAudioManager {
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &inAddr, listenerQueue, handler)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &outAddr, listenerQueue, handler)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devAddr, listenerQueue, handler)
+    }
+
+    public func setSPLHardwareVolumePin(deviceID: AudioObjectID?) {
+        if splPinnedDeviceID != 0, let block = splPinListenerBlock {
+            for selector in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyVolumeScalar] {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: selector,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(splPinnedDeviceID, &addr, listenerQueue, block)
+            }
+        }
+        splPinnedDeviceID = 0
+        splPinListenerBlock = nil
+
+        guard let targetID = deviceID, targetID != 0 else { return }
+
+        _ = setDeviceVolume(targetID, volume: 1.0)
+        splPinnedDeviceID = targetID
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            let current = self.getDeviceVolumeInfo(targetID)
+            if current.hasHardwareVolume && current.volume < 0.995 {
+                _ = self.setDeviceVolume(targetID, volume: 1.0)
+                DispatchQueue.main.async {
+                    self.onSPLVolumePinRestored?()
+                }
+            }
+        }
+        splPinListenerBlock = block
+
+        for selector in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyVolumeScalar] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(targetID, &addr) {
+                AudioObjectAddPropertyListenerBlock(targetID, &addr, listenerQueue, block)
+            }
+        }
     }
 
     // MARK: - Listen Together (Drift-Corrected Multi-Output Aggregate Device)

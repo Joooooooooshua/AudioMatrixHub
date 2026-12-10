@@ -3,18 +3,27 @@ use std::path::PathBuf;
 use std::process;
 
 use audiomatrix_rust_core::{
-    am_dsp_configure, am_dsp_create, am_dsp_destroy, am_dsp_process_stereo_interleaved,
-    am_wav_write_header, decode_float_message, encode_float_message, slugify_str,
-    AmRingBuffer, DspPresetSpeaker, DspPresetTone, SystemAudioController,
+    am_core_version, am_dsp_configure, am_dsp_configure_spl, am_dsp_create, am_dsp_destroy,
+    am_dsp_get_telemetry, am_dsp_process_dual_bus, am_dsp_process_stereo_interleaved,
+    am_wav_write_header, decode_float_message, encode_float_message, equal_spl_master_gain,
+    slugify_str, vmax_from_power, AmRingBuffer, AmSplTelemetry, DspPresetSpeaker, DspPresetTone,
+    SystemAudioController,
 };
 
 fn print_usage() {
     println!(
-        "AudioMatrix PC CLI (v2.0.0 — Windows WASAPI / Linux PipeWire / macOS)
+        "AudioMatrix PC CLI (v2.1.0 — Windows WASAPI / Linux PipeWire / macOS)
 Usage:
   audiomatrix-pc status
   audiomatrix-pc speaker <off|nearfield|studio|stage>
   audiomatrix-pc tone <off|warm|clear|bass|vshape>
+  audiomatrix-pc spl <on|off>
+  audiomatrix-pc dac <dac_id>
+  audiomatrix-pc headphone <hp_id>
+  audiomatrix-pc master-db <-60..0>
+  audiomatrix-pc mix-bypass <on|off>
+  audiomatrix-pc loudness <on|off> [0-100]
+  audiomatrix-pc ceiling <75-105>
   audiomatrix-pc input <device_id>
   audiomatrix-pc output <device_id>
   audiomatrix-pc volume <device_id> <0-100>
@@ -43,7 +52,7 @@ fn run_self_tests() {
         decoded.0 == "/element/node/waves-nx/bypass" && decoded.1 == 1.0,
         "OSC decode mismatch",
     );
-    println!("  [PASS] 1/6: Cross-platform OSC slugify & IEEE-754 binary codec");
+    println!("  [PASS] 1/7: Cross-platform OSC slugify & IEEE-754 binary codec");
 
     // 2. Real-time Rust DSP (ITD/ILD crossfeed, room reflections, EQ, limiter, NaN guard)
     unsafe {
@@ -69,7 +78,7 @@ fn run_self_tests() {
         }
         am_dsp_destroy(dsp);
     }
-    println!("  [PASS] 2/6: Cross-platform Rust AmDspEngine (crossfeed, EQ, limiter & NaN guard)");
+    println!("  [PASS] 2/7: Cross-platform Rust AmDspEngine (crossfeed, EQ, limiter & NaN guard)");
 
     // 3. Lock-free SPSC Ring Buffer
     unsafe {
@@ -87,13 +96,13 @@ fn run_self_tests() {
             "Ring sample verification failed",
         );
     }
-    println!("  [PASS] 3/6: Lock-free AtomicU64 SPSC ring buffer");
+    println!("  [PASS] 3/7: Lock-free AtomicU64 SPSC ring buffer");
 
     // 4. OS Backend Detection & Device Enumeration
     let mut ctrl = SystemAudioController::new();
     check(!ctrl.devices.is_empty(), "Expected >= 1 audio endpoint");
     println!(
-        "  [PASS] 4/6: OS backend [{}] enumerated {} device(s)",
+        "  [PASS] 4/7: OS backend [{}] enumerated {} device(s)",
         ctrl.backend_kind.name(),
         ctrl.devices.len()
     );
@@ -112,7 +121,7 @@ fn run_self_tests() {
     ctrl.set_loopback_active(true);
     check(ctrl.loopback_active, "Loopback enable failed");
     ctrl.set_loopback_active(false);
-    println!("  [PASS] 5/6: Output-stage per-app mixer reset & zero-echo loopback toggle");
+    println!("  [PASS] 5/7: Output-stage per-app mixer reset & zero-echo loopback toggle");
 
     // 6. 48kHz IEEE Float32 WAV Recorder & DSP File Export
     let mut hdr = [0u8; 44];
@@ -128,9 +137,57 @@ fn run_self_tests() {
     let meta = std::fs::metadata(&saved).unwrap();
     check(meta.len() == 44 + 1024 * 8, "WAV recorded byte count mismatch");
     let _ = std::fs::remove_file(&rec_path);
-    println!("  [PASS] 6/6: 48kHz IEEE Float32 internal WAV recorder & file export");
+    println!("  [PASS] 6/7: 48kHz IEEE Float32 internal WAV recorder & file export");
 
-    println!("All 6 cross-platform self-test suites passed.");
+    // 7. SPL Calibration Physics, Equal-SPL Offset, Dual-Bus DAW Bypass & Brickwall Limiter
+    let ver = unsafe { std::ffi::CStr::from_ptr(am_core_version()).to_str().unwrap() };
+    check(ver == "2.1.0", "Core version must be 2.1.0");
+    check(
+        (vmax_from_power(0.25, 36.0) - 3.0).abs() < 1e-6,
+        "Power-to-Vmax conversion failed",
+    );
+    let mut spl_ctrl = SystemAudioController::new();
+    let spl_hd = spl_ctrl.current_spl_max_db();
+    spl_ctrl.set_spl_mode(true);
+    spl_ctrl.select_headphone("aria2");
+    let spl_aria = spl_ctrl.current_spl_max_db();
+    let expected_gain = equal_spl_master_gain(-18.0, spl_hd, spl_aria);
+    check(
+        (spl_ctrl.master_gain_db as f64 - expected_gain).abs() <= 0.51,
+        "Equal-SPL switch trim mismatch",
+    );
+
+    unsafe {
+        let dsp = am_dsp_create(48_000.0);
+        am_dsp_configure(dsp, 48_000.0, true, 0.0, 0.0, 6.0, 0.0, 6.0, true);
+        am_dsp_configure_spl(dsp, true, true, 112.0, 0.0, 88.0, false, 0.65, 80.0, false);
+        let n = 2048;
+        let mut casual = vec![0.0f32; n * 2];
+        let mut daw = vec![0.0f32; n * 2];
+        for i in 0..n {
+            let s = 0.9 * (i as f32 * 2.0 * std::f32::consts::PI * 1000.0 / 48_000.0).sin();
+            daw[i * 2] = s;
+            daw[i * 2 + 1] = s;
+        }
+        am_dsp_process_dual_bus(dsp, casual.as_mut_ptr(), daw.as_ptr(), true, n);
+        let tail_peak = casual[(n - 512) * 2..]
+            .iter()
+            .fold(0.0f32, |m, v| m.max(v.abs()));
+        check(
+            tail_peak <= 0.075,
+            "Lookahead Brickwall Limiter failed to cap DAW signal at 88 dB SPL",
+        );
+        let mut tel = AmSplTelemetry::default();
+        am_dsp_get_telemetry(dsp, &mut tel);
+        check(
+            tel.short_term_dba > 65.0 && tel.limiter_gr_db < -5.0,
+            "SPL telemetry invalid",
+        );
+        am_dsp_destroy(dsp);
+    }
+    println!("  [PASS] 7/7: SPL calibration, Equal-SPL compensation, DAW dual-bus & ceiling limiter");
+
+    println!("All 7 cross-platform self-test suites passed.");
 }
 
 fn main() {
@@ -172,6 +229,15 @@ fn main() {
                     (d.volume * 100.0).round() as i32
                 );
             }
+            println!(
+                "SPL Reference  : {} | {} + {} (SPLmax {:.1} dB) | Master {:+.1} dB | Ceiling {:.0} dB",
+                if ctrl.spl_mode_enabled { "On" } else { "Off" },
+                ctrl.current_dac().map(|d| d.name.as_str()).unwrap_or("-"),
+                ctrl.current_headphone().map(|h| h.name.as_str()).unwrap_or("-"),
+                ctrl.current_spl_max_db(),
+                ctrl.master_gain_db,
+                ctrl.spl_ceiling_db
+            );
             println!("\nDevices ({}):", ctrl.devices.len());
             for d in &ctrl.devices {
                 println!("  - [{}] {} ({})", d.id, d.name, d.transport);
@@ -202,6 +268,57 @@ fn main() {
             next.apply_tone_mode(tone);
             ctrl.update_dsp_config(next);
             println!("Tone profile: {}", ctrl.dsp_state.summary_title());
+        }
+        "spl" => {
+            let on = args.get(1).map(|s| s == "on").unwrap_or(false);
+            ctrl.set_spl_mode(on);
+            println!("SPL Reference: {}", if on { "On" } else { "Off" });
+        }
+        "dac" => {
+            if let Some(id) = args.get(1) {
+                ctrl.select_dac(id);
+                println!("Selected DAC: {} (SPLmax {:.1} dB)", id, ctrl.current_spl_max_db());
+            } else {
+                for d in &ctrl.dacs {
+                    println!("  {} : {} (Vmax={}V, Zout={}Ω)", d.id, d.name, d.v_max, d.z_out);
+                }
+            }
+        }
+        "headphone" => {
+            if let Some(id) = args.get(1) {
+                ctrl.select_headphone(id);
+                println!("Selected Headphone: {} (Master {:+.1} dB)", id, ctrl.master_gain_db);
+            } else {
+                for h in &ctrl.headphones {
+                    println!("  {} : {} ({}Ω)", h.id, h.name, h.impedance);
+                }
+            }
+        }
+        "master-db" => {
+            let db: f32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(-18.0);
+            ctrl.set_master_gain_db(db);
+            println!("Master Gain: {:+.1} dB", ctrl.master_gain_db);
+        }
+        "mix-bypass" => {
+            let on = args.get(1).map(|s| s == "on").unwrap_or(false);
+            ctrl.mixing_bypass = on;
+            ctrl.sync_spl_to_dsp();
+            println!("Mixing Bypass: {}", if on { "On" } else { "Off" });
+        }
+        "loudness" => {
+            let on = args.get(1).map(|s| s == "on").unwrap_or(true);
+            ctrl.loudness_enabled = on;
+            if let Some(pct) = args.get(2).and_then(|s| s.parse::<f32>().ok()) {
+                ctrl.loudness_strength = (pct / 100.0).clamp(0.0, 1.0);
+            }
+            ctrl.sync_spl_to_dsp();
+            println!("ISO 226 Loudness: {} ({}%)", if on { "On" } else { "Off" }, (ctrl.loudness_strength * 100.0).round() as i32);
+        }
+        "ceiling" => {
+            let db: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(90.0);
+            ctrl.spl_ceiling_db = db.clamp(75.0, 105.0);
+            ctrl.sync_spl_to_dsp();
+            println!("SPL Ceiling: {:.0} dB SPL", ctrl.spl_ceiling_db);
         }
         "input" => {
             let id = args.get(1).unwrap_or_else(|| process::exit(1));

@@ -8,6 +8,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 echo "Building Rust C-ABI Core (libaudiomatrix_rust_core.a)..."
 cargo build --release --manifest-path "$PROJECT_DIR/rust-core/Cargo.toml"
 
+if [[ "$(xcode-select -p 2>/dev/null)" == "/Library/Developer/CommandLineTools" ]] \
+   && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] \
+   && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+fi
+
 if [ ! -f "$PROJECT_DIR/.build/release/AudioMatrixHub" ] || [ ! -f "$PROJECT_DIR/.build/release/audiomatrix" ]; then
     echo "Building SwiftUI & CLI release binaries..."
     (cd "$PROJECT_DIR" && swift build -c release)
@@ -61,9 +67,9 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

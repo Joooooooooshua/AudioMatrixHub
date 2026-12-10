@@ -11,7 +11,7 @@ struct AudioMatrixHubApp: App {
             AudioMatrixControlCenterView(vm: vm)
                 .frame(width: 344)
         } label: {
-            Image(systemName: vm.isRecording ? "record.circle.fill" : ((vm.builtInDSP.isEnabled || vm.externalElementDSPEnabled || vm.loopbackActive) ? "waveform.circle.fill" : "waveform"))
+            Image(systemName: vm.isRecording ? "record.circle.fill" : ((vm.builtInDSP.isEnabled || vm.splConfig.enabled || vm.externalElementDSPEnabled || vm.loopbackActive) ? "waveform.circle.fill" : "waveform"))
         }
         .menuBarExtraStyle(.window)
     }
@@ -25,6 +25,19 @@ struct AudioMatrixControlCenterView: View {
     @State private var showAppRouting: Bool = false
     @State private var showAllRunningApps: Bool = false
     @State private var showAllLoopbackApps: Bool = false
+    @State private var showSPLDetails: Bool = true
+    @State private var showAddGearForm: Bool = false
+    @State private var addGearIsHeadphone: Bool = true
+    @State private var newGearName: String = ""
+    @State private var newDACPowerMode: Bool = false
+    @State private var newDACVMax: Double = 2.0
+    @State private var newDACPowerWatts: Double = 0.5
+    @State private var newDACLoadOhms: Double = 32.0
+    @State private var newDACZOut: Double = 0.5
+    @State private var newHPImpedance: Double = 32.0
+    @State private var newHPUnit: SensitivityUnit = .dbPerVrms
+    @State private var newHPSensitivity: Double = 106.0
+    @State private var newHPCalOffset: Double = 0.0
 
     private var physicalOutputs: [AudioDeviceInfo] {
         vm.physicalOutputDevices()
@@ -51,6 +64,27 @@ struct AudioMatrixControlCenterView: View {
                         Text("VST3 / AU Host")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.accentColor)
+                    } else if vm.splConfig.enabled {
+                        HStack(spacing: 5) {
+                            if vm.splConfig.mixingBypass {
+                                Text("Mix Bypass")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.orange)
+                            } else {
+                                Text("SPL Ref")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                            }
+                            if let deltaNotice = vm.lastEqualSPLDeltaNotice {
+                                Text(deltaNotice)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(.green)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.14))
+                                    .cornerRadius(3)
+                            }
+                        }
                     } else if vm.builtInDSP.isEnabled {
                         Text(vm.builtInDSP.summaryTitle)
                             .font(.system(size: 10, weight: .medium))
@@ -70,6 +104,10 @@ struct AudioMatrixControlCenterView: View {
                                 get: { vm.primaryVolume },
                                 set: { vm.setPrimaryVolume($0) }
                             ),
+                            splModeEnabled: vm.splConfig.enabled,
+                            masterGainDB: vm.splConfig.masterGainDB,
+                            onMasterGainChange: { vm.setMasterGainDB($0) },
+                            onMasterStep: { vm.stepMasterGainDB($0) },
                             onSelect: { vm.selectPhysicalOutput(dev) }
                         )
                     }
@@ -145,6 +183,12 @@ struct AudioMatrixControlCenterView: View {
                 .padding(.horizontal, 6)
                 .padding(.top, 2)
             }
+
+            Divider()
+
+            // MARK: - SPL Reference & Hearing Guard
+
+            splReferenceSection
 
             Divider()
 
@@ -353,7 +397,7 @@ struct AudioMatrixControlCenterView: View {
                 }
                 .buttonStyle(.plain)
 
-                Text("·")
+            Text("·")
                     .foregroundColor(.secondary)
 
                 Button(action: {
@@ -380,6 +424,360 @@ struct AudioMatrixControlCenterView: View {
         .onChange(of: showLoopbackPanel) { _, expanded in
             if expanded {
                 vm.refreshAll()
+            }
+        }
+    }
+
+    // MARK: - SPL Reference & Hearing Guard
+
+    private var splReferenceSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Toggle(isOn: Binding(
+                    get: { vm.splConfig.enabled },
+                    set: { vm.setSPLModeEnabled($0) }
+                )) {
+                    Text("SPL Reference")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.secondary)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+                Spacer()
+
+                if vm.splConfig.enabled {
+                    Button(action: { vm.setMixingBypass(!vm.splConfig.mixingBypass) }) {
+                        Text("Mix Bypass")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(vm.splConfig.mixingBypass ? Color.orange : Color.primary.opacity(0.07))
+                            .foregroundColor(vm.splConfig.mixingBypass ? .white : .primary)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            showAddGearForm.toggle()
+                        }
+                    }) {
+                        Text("Gear +")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(showAddGearForm ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.06))
+                            .foregroundColor(showAddGearForm ? .accentColor : .secondary)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { vm.openGearProfilesJSON() }) {
+                        Text("JSON")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06))
+                            .foregroundColor(.secondary)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if vm.splConfig.enabled {
+                let liveVal = vm.splUnweightedDisplay ? vm.telemetry.shortTermUnweighted : vm.telemetry.shortTermDBA
+                let peakVal = vm.splUnweightedDisplay ? vm.telemetry.fastPeakUnweighted : vm.telemetry.fastPeakDBA
+                let splColor: Color = liveVal >= 82.0 ? .red : (liveVal >= 75.0 ? .orange : .green)
+
+                // Telemetry Meter Strip
+                HStack(spacing: 8) {
+                    Button(action: { vm.toggleSPLUnweightedDisplay() }) {
+                        HStack(alignment: .firstTextBaseline, spacing: 3) {
+                            Text(String(format: "%.1f", max(0.0, liveVal)))
+                                .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                .foregroundColor(splColor)
+                            Text(vm.splUnweightedDisplay ? "dB SPL" : "dBA")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(String(format: "Peak %.1f", max(0.0, peakVal)))
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundColor(.secondary)
+                            Button(action: { vm.resetHearingDoseToday() }) {
+                                Text(String(format: "WHO %.0f%%", vm.hearingDose.dosePercent))
+                                    .font(.system(size: 10, weight: vm.hearingDose.dosePercent >= 80.0 ? .semibold : .regular).monospacedDigit())
+                                    .foregroundColor(vm.hearingDose.dosePercent >= 80.0 ? .red : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Click to reset today's WHO dose")
+                        }
+                        Text(String(format: "Max %.1f · Ref %.0f", vm.currentSPLMaxDB(), vm.telemetry.targetSPLDB))
+                            .font(.system(size: 9).monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+
+                    Spacer()
+
+                    if vm.telemetry.limiterGRdB < -0.1 {
+                        Text(String(format: "GR %.1f dB", vm.telemetry.limiterGRdB))
+                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.red)
+                            .cornerRadius(4)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.04))
+                .cornerRadius(7)
+
+                // Gear Selectors
+                VStack(spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("DAC")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 58, alignment: .leading)
+                        Picker("", selection: Binding(
+                            get: { vm.splConfig.selectedDACId },
+                            set: { vm.selectDAC(id: $0) }
+                        )) {
+                            ForEach(vm.gearLibrary.dacs) { dac in
+                                Text(dac.name).tag(dac.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Headphone")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 58, alignment: .leading)
+                        Picker("", selection: Binding(
+                            get: { vm.splConfig.selectedHeadphoneId },
+                            set: { vm.selectHeadphone(id: $0) }
+                        )) {
+                            ForEach(vm.gearLibrary.headphones) { hp in
+                                Text(hp.name).tag(hp.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                }
+
+                // Inline Add Custom Gear Form
+                if showAddGearForm {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Picker("", selection: $addGearIsHeadphone) {
+                                Text("Headphone").tag(true)
+                                Text("DAC").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            .controlSize(.mini)
+                        }
+
+                        TextField(addGearIsHeadphone ? "Model name" : "DAC mode name", text: $newGearName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11))
+
+                        if addGearIsHeadphone {
+                            HStack(spacing: 6) {
+                                Text("Ω")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                TextField("32", value: $newHPImpedance, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10))
+                                    .frame(width: 48)
+                                Picker("", selection: $newHPUnit) {
+                                    Text("dB/V").tag(SensitivityUnit.dbPerVrms)
+                                    Text("dB/mW").tag(SensitivityUnit.dbPerMw)
+                                }
+                                .labelsHidden()
+                                .controlSize(.mini)
+                                .frame(width: 72)
+                                TextField("106", value: $newHPSensitivity, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10))
+                                    .frame(width: 54)
+                                Button("Add") {
+                                    vm.addCustomHeadphone(
+                                        name: newGearName,
+                                        impedance: newHPImpedance,
+                                        unit: newHPUnit,
+                                        sensitivity: newHPSensitivity,
+                                        calOffset: newHPCalOffset
+                                    )
+                                    newGearName = ""
+                                    showAddGearForm = false
+                                }
+                                .controlSize(.mini)
+                            }
+                        } else {
+                            HStack(spacing: 5) {
+                                Picker("", selection: $newDACPowerMode) {
+                                    Text("Vrms").tag(false)
+                                    Text("W@Ω").tag(true)
+                                }
+                                .labelsHidden()
+                                .controlSize(.mini)
+                                .frame(width: 62)
+
+                                if newDACPowerMode {
+                                    TextField("W", value: $newDACPowerWatts, format: .number)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 10))
+                                        .frame(width: 46)
+                                    TextField("Ω", value: $newDACLoadOhms, format: .number)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 10))
+                                        .frame(width: 42)
+                                } else {
+                                    TextField("Vrms", value: $newDACVMax, format: .number)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 10))
+                                        .frame(width: 54)
+                                }
+                                Text("Z")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                                TextField("0.5", value: $newDACZOut, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 10))
+                                    .frame(width: 38)
+                                Button("Add") {
+                                    if newDACPowerMode {
+                                        vm.addCustomDACFromPower(
+                                            name: newGearName,
+                                            ratedWatts: newDACPowerWatts,
+                                            loadOhms: newDACLoadOhms,
+                                            zOut: newDACZOut
+                                        )
+                                    } else {
+                                        vm.addCustomDAC(name: newGearName, vMax: newDACVMax, zOut: newDACZOut)
+                                    }
+                                    newGearName = ""
+                                    showAddGearForm = false
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                    .padding(6)
+                    .background(Color.primary.opacity(0.04))
+                    .cornerRadius(6)
+                }
+
+                // ISO 226 & Ceiling Controls
+                VStack(spacing: 5) {
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { vm.splConfig.loudnessEnabled },
+                            set: { vm.setLoudnessEnabled($0) }
+                        )) {
+                            Text("ISO 226")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(vm.splConfig.mixingBypass)
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(vm.splConfig.loudnessStrength) },
+                                set: { vm.setLoudnessStrength(Float($0)) }
+                            ),
+                            in: 0.0...1.0
+                        )
+                        .controlSize(.mini)
+                        .disabled(!vm.splConfig.loudnessEnabled || vm.splConfig.mixingBypass)
+
+                        Text("\(Int((vm.splConfig.loudnessStrength * 100).rounded()))%")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Ceiling")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 58, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { vm.splConfig.ceilingDB },
+                                set: { vm.setSPLCeilingDB($0) }
+                            ),
+                            in: 75.0...105.0,
+                            step: 1.0
+                        )
+                        .controlSize(.mini)
+                        Text("\(Int(vm.splConfig.ceilingDB.rounded())) dB")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Cal Offset")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: 58, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { vm.currentHeadphone().calOffset },
+                                set: { vm.updateHeadphoneCalOffset($0) }
+                            ),
+                            in: -6.0...6.0,
+                            step: 0.5
+                        )
+                        .controlSize(.mini)
+                        Text(String(format: "%+.1f dB", vm.currentHeadphone().calOffset))
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 44, alignment: .trailing)
+                    }
+
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { vm.splConfig.casualAGCEnabled },
+                            set: { vm.setCasualAGCEnabled($0) }
+                        )) {
+                            Text("Casual AGC")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(vm.splConfig.mixingBypass)
+
+                        Spacer()
+
+                        Text("Ref \(Int(vm.splConfig.refSPLdB.rounded())) dB")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                        Stepper("", value: Binding(
+                            get: { vm.splConfig.refSPLdB },
+                            set: { vm.setRefSPLdB($0) }
+                        ), in: 70.0...90.0, step: 1.0)
+                        .labelsHidden()
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 4)
             }
         }
     }
@@ -905,6 +1303,17 @@ struct AudioMatrixControlCenterView: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .lineLimit(1)
                                 Spacer()
+                                let isDAW = vm.dawBundleIDs.contains(app.bundleId)
+                                Button(action: { vm.toggleDAWBundle(app.bundleId) }) {
+                                    Text("DAW")
+                                        .font(.system(size: 9, weight: isDAW ? .semibold : .regular))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(isDAW ? Color.accentColor : Color.primary.opacity(0.06))
+                                        .foregroundColor(isDAW ? .white : .secondary)
+                                        .cornerRadius(3)
+                                }
+                                .buttonStyle(.plain)
                                 Menu {
                                     Button("System Default") {
                                         vm.clearAppRoute(app)
@@ -996,6 +1405,10 @@ struct OutputDeviceRow: View {
     let device: AudioDeviceInfo
     let isSelected: Bool
     @Binding var volume: Float
+    var splModeEnabled: Bool = false
+    var masterGainDB: Float = -18.0
+    var onMasterGainChange: ((Float) -> Void)? = nil
+    var onMasterStep: ((Float) -> Void)? = nil
     let onSelect: () -> Void
 
     @State private var isHovered: Bool = false
@@ -1036,25 +1449,67 @@ struct OutputDeviceRow: View {
             .buttonStyle(.plain)
 
             if isSelected {
-                HStack(spacing: 8) {
-                    Image(systemName: volume < 0.01 ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"))
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .frame(width: 26)
-                    Slider(
-                        value: Binding(
-                            get: { Double(volume) },
-                            set: { volume = Float($0) }
-                        ),
-                        in: 0.0...1.0
-                    )
-                    .controlSize(.mini)
-                    Text("\(Int((volume * 100).rounded()))%")
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundColor(.secondary)
-                        .frame(width: 32, alignment: .trailing)
+                if splModeEnabled {
+                    HStack(spacing: 5) {
+                        Text("DAC 100%")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.green.opacity(0.14))
+                            .cornerRadius(3)
+                        Button(action: { onMasterStep?(-0.5) }) {
+                            Text("-")
+                                .font(.system(size: 10, weight: .semibold))
+                                .frame(width: 14, height: 14)
+                                .background(Color.primary.opacity(0.08))
+                                .cornerRadius(3)
+                        }
+                        .buttonStyle(.plain)
+                        Slider(
+                            value: Binding(
+                                get: { Double(masterGainDB) },
+                                set: { onMasterGainChange?(Float($0)) }
+                            ),
+                            in: -60.0...0.0,
+                            step: 0.5
+                        )
+                        .controlSize(.mini)
+                        Button(action: { onMasterStep?(0.5) }) {
+                            Text("+")
+                                .font(.system(size: 10, weight: .semibold))
+                                .frame(width: 14, height: 14)
+                                .background(Color.primary.opacity(0.08))
+                                .cornerRadius(3)
+                        }
+                        .buttonStyle(.plain)
+                        Text(String(format: "%+.1f dB", masterGainDB))
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 50, alignment: .trailing)
+                    }
+                    .padding(.bottom, 2)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: volume < 0.01 ? "speaker.slash.fill" : (volume < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"))
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .frame(width: 26)
+                        Slider(
+                            value: Binding(
+                                get: { Double(volume) },
+                                set: { volume = Float($0) }
+                            ),
+                            in: 0.0...1.0
+                        )
+                        .controlSize(.mini)
+                        Text("\(Int((volume * 100).rounded()))%")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundColor(.secondary)
+                            .frame(width: 32, alignment: .trailing)
+                    }
+                    .padding(.bottom, 2)
                 }
-                .padding(.bottom, 2)
             }
         }
         .padding(.horizontal, 8)

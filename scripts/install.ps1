@@ -8,7 +8,7 @@ try {
     $SourceDir = if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "audiomatrix-desktop.exe"))) {
         $PSScriptRoot
     } else {
-        $ZipName = "AudioMatrixHub-v2.0.0-Windows-x64.zip"
+        $ZipName = "AudioMatrixHub-v2.1.0-Windows-x64.zip"
         $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$ZipName"
         $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("AudioMatrixHub_" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Force -Path $TempDir | Out-Null

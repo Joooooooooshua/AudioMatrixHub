@@ -2,9 +2,8 @@ import Foundation
 import os.lock
 import CAudioMatrixRust
 
-/// Swift wrapper around the zero-allocation cross-platform Rust DSP engine (`libaudiomatrix_rust_core.a`).
-/// Provides ITD/ILD speaker simulation, 4-tap early studio room reflections, click-free ramped
-/// 3-band biquad Tone EQ, and soft-knee headroom limiting via C-ABI FFI.
+/// Swift wrapper around the zero-allocation cross-platform Rust DSP, ISO 226 Loudness,
+/// Lookahead Brickwall SPL Limiter & IEC 61672 A-Weighting Meter (`libaudiomatrix_rust_core.a`).
 public final class BuiltInDSPEngine {
     public static var rustCoreVersion: String {
         String(cString: am_core_version())
@@ -14,9 +13,28 @@ public final class BuiltInDSPEngine {
         String(cString: am_platform_backend_name())
     }
 
+    public static func vMaxFromPower(watts: Double, loadOhms: Double) -> Double {
+        am_spl_vmax_from_power(watts, loadOhms)
+    }
+
+    public static func computeSPLMax(dac: DACProfile, headphone: HeadphoneProfile) -> Double {
+        headphone.splMax(on: dac)
+    }
+
+    public static func equalSPLMasterGain(oldMasterDB: Float, oldSPLMax: Double, newSPLMax: Double) -> Float {
+        let raw = Double(oldMasterDB) - (newSPLMax - oldSPLMax)
+        let quantized = floor(raw * 2.0) * 0.5
+        return Float(max(-60.0, min(0.0, quantized)))
+    }
+
     private var paramLock = os_unfair_lock_s()
+    private var telemetryLock = os_unfair_lock_s()
     private var targetSettings: BuiltInDSPSettings
+    private var targetSPLConfig = SPLReferenceConfig()
+    private var targetSPLMaxDB: Double = 111.78
+    private var pendingDosePercent: Double? = nil
     private var pendingReset: Bool = false
+    private var cachedTelemetry = AmSplTelemetry()
 
     public private(set) var sampleRate: Double
     private let rustEngine: OpaquePointer
@@ -52,6 +70,48 @@ public final class BuiltInDSPEngine {
         os_unfair_lock_unlock(&paramLock)
     }
 
+    public func updateSPLConfig(_ splConfig: SPLReferenceConfig, splMaxDB: Double) {
+        os_unfair_lock_lock(&paramLock)
+        targetSPLConfig = splConfig
+        targetSPLMaxDB = splMaxDB
+        os_unfair_lock_unlock(&paramLock)
+    }
+
+    public func setHearingDosePercent(_ percent: Double) {
+        let clamped = max(0.0, min(999.0, percent))
+        os_unfair_lock_lock(&paramLock)
+        pendingDosePercent = clamped
+        os_unfair_lock_unlock(&paramLock)
+
+        os_unfair_lock_lock(&telemetryLock)
+        cachedTelemetry.dose_percent = clamped
+        os_unfair_lock_unlock(&telemetryLock)
+    }
+
+    public func readTelemetry() -> SPLTelemetrySnapshot {
+        os_unfair_lock_lock(&telemetryLock)
+        let raw = cachedTelemetry
+        os_unfair_lock_unlock(&telemetryLock)
+
+        os_unfair_lock_lock(&paramLock)
+        let configuredSPLMax = targetSPLMaxDB
+        let configuredTargetSPL = configuredSPLMax - 14.0 + Double(targetSPLConfig.masterGainDB)
+        os_unfair_lock_unlock(&paramLock)
+
+        let splMax: Float = raw.spl_max_db > 0 ? raw.spl_max_db : Float(configuredSPLMax)
+        let targetSPL: Float = raw.spl_max_db > 0 ? raw.target_spl_db : Float(configuredTargetSPL)
+        return SPLTelemetrySnapshot(
+            shortTermDBA: raw.short_term_dba,
+            shortTermUnweighted: raw.short_term_unweighted,
+            fastPeakDBA: raw.fast_peak_dba,
+            fastPeakUnweighted: raw.fast_peak_unweighted,
+            limiterGRdB: raw.limiter_gr_db,
+            dosePercent: raw.dose_percent,
+            splMaxDB: splMax,
+            targetSPLDB: targetSPL
+        )
+    }
+
     public func currentSettings() -> BuiltInDSPSettings {
         os_unfair_lock_lock(&paramLock)
         let copy = targetSettings
@@ -73,17 +133,33 @@ public final class BuiltInDSPEngine {
     }
 
     public func processStereoInterleaved(_ buffer: UnsafeMutableBufferPointer<Float>, frameCount: Int) {
-        guard frameCount > 0, let base = buffer.baseAddress, buffer.count >= frameCount * 2 else { return }
+        guard let base = buffer.baseAddress, buffer.count >= frameCount * 2 else { return }
+        processDualBusStereoInterleaved(casual: base, dawDirect: nil, frameCount: frameCount)
+    }
+
+    public func processDualBusStereoInterleaved(
+        casual: UnsafeMutablePointer<Float>,
+        dawDirect: UnsafePointer<Float>?,
+        frameCount: Int
+    ) {
+        guard frameCount > 0 else { return }
 
         os_unfair_lock_lock(&paramLock)
         let target = targetSettings
+        let spl = targetSPLConfig
+        let splMax = targetSPLMaxDB
         let sr = sampleRate
         let shouldReset = pendingReset
         pendingReset = false
+        let initialDose = pendingDosePercent
+        pendingDosePercent = nil
         os_unfair_lock_unlock(&paramLock)
 
         if shouldReset {
             am_dsp_reset(rustEngine)
+        }
+        if let dose = initialDose {
+            am_dsp_set_dose_percent(rustEngine, dose)
         }
         am_dsp_configure(
             rustEngine,
@@ -96,6 +172,29 @@ public final class BuiltInDSPEngine {
             target.trebleTiltDB,
             target.safeHeadroomLimiter
         )
-        am_dsp_process_stereo_interleaved(rustEngine, base, frameCount)
+        am_dsp_configure_spl(
+            rustEngine,
+            spl.enabled,
+            spl.mixingBypass,
+            splMax,
+            spl.masterGainDB,
+            spl.ceilingDB,
+            spl.loudnessEnabled,
+            spl.loudnessStrength,
+            spl.refSPLdB,
+            spl.casualAGCEnabled
+        )
+        am_dsp_process_dual_bus(
+            rustEngine,
+            casual,
+            dawDirect,
+            dawDirect != nil,
+            frameCount
+        )
+        var snap = AmSplTelemetry()
+        am_dsp_get_telemetry(rustEngine, &snap)
+        os_unfair_lock_lock(&telemetryLock)
+        cachedTelemetry = snap
+        os_unfair_lock_unlock(&telemetryLock)
     }
 }

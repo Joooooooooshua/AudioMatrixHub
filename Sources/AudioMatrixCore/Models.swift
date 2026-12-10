@@ -418,6 +418,257 @@ public struct LoopbackConfig: Codable, Equatable {
     }
 }
 
+public enum SensitivityUnit: String, Codable, CaseIterable, Identifiable {
+    case dbPerVrms = "dB/Vrms"
+    case dbPerMw = "dB/mW"
+
+    public var id: String { rawValue }
+}
+
+public struct DACProfile: Codable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var vMax: Double
+    public var zOut: Double
+
+    public init(id: String = UUID().uuidString, name: String, vMax: Double, zOut: Double = 0.0) {
+        self.id = id
+        self.name = name
+        self.vMax = max(0.05, vMax)
+        self.zOut = max(0.0, zOut)
+    }
+
+    public static func fromPower(id: String = UUID().uuidString, name: String, watts: Double, loadOhms: Double, zOut: Double = 0.0) -> DACProfile {
+        let v = am_spl_vmax_from_power(watts, loadOhms)
+        return DACProfile(id: id, name: name, vMax: max(0.05, v), zOut: zOut)
+    }
+}
+
+public struct HeadphoneProfile: Codable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var impedance: Double
+    public var sensitivityUnit: SensitivityUnit
+    public var sensitivityValue: Double
+    public var calOffset: Double
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        impedance: Double,
+        sensitivityUnit: SensitivityUnit,
+        sensitivityValue: Double,
+        calOffset: Double = 0.0
+    ) {
+        self.id = id
+        self.name = name
+        self.impedance = max(1.0, impedance)
+        self.sensitivityUnit = sensitivityUnit
+        self.sensitivityValue = sensitivityValue
+        self.calOffset = max(-6.0, min(6.0, calOffset))
+    }
+
+    public func splMax(on dac: DACProfile) -> Double {
+        am_spl_compute_max(
+            dac.vMax,
+            dac.zOut,
+            impedance,
+            sensitivityValue,
+            sensitivityUnit == .dbPerMw,
+            calOffset
+        )
+    }
+}
+
+public struct GearProfileLibrary: Codable, Equatable {
+    public var dacs: [DACProfile]
+    public var headphones: [HeadphoneProfile]
+
+    public init(dacs: [DACProfile] = GearProfileLibrary.defaultDACs, headphones: [HeadphoneProfile] = GearProfileLibrary.defaultHeadphones) {
+        self.dacs = dacs.isEmpty ? Self.defaultDACs : dacs
+        self.headphones = headphones.isEmpty ? Self.defaultHeadphones : headphones
+    }
+
+    public static let defaultDACs: [DACProfile] = [
+        DACProfile(id: "sk02_35_low", name: "Fosi SK02 (3.5mm Low Gain Max)", vMax: 1.80, zOut: 0.5),
+        DACProfile(id: "sk02_35_high", name: "Fosi SK02 (3.5mm High Gain Max)", vMax: 3.00, zOut: 0.5),
+        DACProfile(id: "sk02_44_low", name: "Fosi SK02 (4.4mm Low Gain Max)", vMax: 3.35, zOut: 1.0)
+    ]
+
+    public static let defaultHeadphones: [HeadphoneProfile] = [
+        HeadphoneProfile(id: "hd550", name: "Sennheiser HD 550", impedance: 150.0, sensitivityUnit: .dbPerVrms, sensitivityValue: 106.7, calOffset: 0.0),
+        HeadphoneProfile(id: "he400se", name: "HiFiMAN HE400se", impedance: 32.0, sensitivityUnit: .dbPerMw, sensitivityValue: 91.0, calOffset: 0.0),
+        HeadphoneProfile(id: "m50x", name: "Audio-Technica ATH-M50x", impedance: 38.0, sensitivityUnit: .dbPerMw, sensitivityValue: 99.0, calOffset: 0.0),
+        HeadphoneProfile(id: "aria2", name: "Moondrop Aria 2", impedance: 33.0, sensitivityUnit: .dbPerVrms, sensitivityValue: 122.0, calOffset: 0.0)
+    ]
+
+    public static func load(from path: String = AudioMatrixPaths.defaultGearProfilesPath) -> GearProfileLibrary {
+        let resolved = AudioMatrixPaths.expandTilde(path)
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: resolved)),
+           let decoded = try? JSONDecoder().decode(GearProfileLibrary.self, from: data) {
+            return decoded
+        }
+        let defaults = GearProfileLibrary()
+        try? defaults.save(to: resolved)
+        return defaults
+    }
+
+    public func save(to path: String = AudioMatrixPaths.defaultGearProfilesPath) throws {
+        let resolved = AudioMatrixPaths.expandTilde(path)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(self)
+        let url = URL(fileURLWithPath: resolved)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+public struct SPLReferenceConfig: Codable, Equatable {
+    public var enabled: Bool
+    public var selectedDACId: String
+    public var selectedHeadphoneId: String
+    public var masterGainDB: Float
+    public var loudnessEnabled: Bool
+    public var loudnessStrength: Float
+    public var refSPLdB: Double
+    public var mixingBypass: Bool
+    public var ceilingDB: Double
+    public var casualAGCEnabled: Bool
+    public var showUnweightedSPL: Bool
+
+    public init(
+        enabled: Bool = false,
+        selectedDACId: String = "sk02_35_low",
+        selectedHeadphoneId: String = "hd550",
+        masterGainDB: Float = -18.0,
+        loudnessEnabled: Bool = true,
+        loudnessStrength: Float = 0.65,
+        refSPLdB: Double = 80.0,
+        mixingBypass: Bool = false,
+        ceilingDB: Double = 90.0,
+        casualAGCEnabled: Bool = false,
+        showUnweightedSPL: Bool = false
+    ) {
+        self.enabled = enabled
+        self.selectedDACId = selectedDACId
+        self.selectedHeadphoneId = selectedHeadphoneId
+        self.masterGainDB = masterGainDB
+        self.loudnessEnabled = loudnessEnabled
+        self.loudnessStrength = loudnessStrength
+        self.refSPLdB = refSPLdB
+        self.mixingBypass = mixingBypass
+        self.ceilingDB = ceilingDB
+        self.casualAGCEnabled = casualAGCEnabled
+        self.showUnweightedSPL = showUnweightedSPL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.selectedDACId = try c.decodeIfPresent(String.self, forKey: .selectedDACId) ?? "sk02_35_low"
+        self.selectedHeadphoneId = try c.decodeIfPresent(String.self, forKey: .selectedHeadphoneId) ?? "hd550"
+        self.masterGainDB = try c.decodeIfPresent(Float.self, forKey: .masterGainDB) ?? -18.0
+        self.loudnessEnabled = try c.decodeIfPresent(Bool.self, forKey: .loudnessEnabled) ?? true
+        self.loudnessStrength = try c.decodeIfPresent(Float.self, forKey: .loudnessStrength) ?? 0.65
+        self.refSPLdB = try c.decodeIfPresent(Double.self, forKey: .refSPLdB) ?? 80.0
+        self.mixingBypass = try c.decodeIfPresent(Bool.self, forKey: .mixingBypass) ?? false
+        self.ceilingDB = try c.decodeIfPresent(Double.self, forKey: .ceilingDB) ?? 90.0
+        self.casualAGCEnabled = try c.decodeIfPresent(Bool.self, forKey: .casualAGCEnabled) ?? false
+        self.showUnweightedSPL = try c.decodeIfPresent(Bool.self, forKey: .showUnweightedSPL) ?? false
+    }
+}
+
+public struct SPLTelemetrySnapshot: Equatable {
+    public var shortTermDBA: Float = 0.0
+    public var shortTermUnweighted: Float = 0.0
+    public var fastPeakDBA: Float = 0.0
+    public var fastPeakUnweighted: Float = 0.0
+    public var limiterGRdB: Float = 0.0
+    public var dosePercent: Double = 0.0
+    public var splMaxDB: Float = 111.78
+    public var targetSPLDB: Float = 79.78
+
+    public init(
+        shortTermDBA: Float = 0.0,
+        shortTermUnweighted: Float = 0.0,
+        fastPeakDBA: Float = 0.0,
+        fastPeakUnweighted: Float = 0.0,
+        limiterGRdB: Float = 0.0,
+        dosePercent: Double = 0.0,
+        splMaxDB: Float = 111.78,
+        targetSPLDB: Float = 79.78
+    ) {
+        self.shortTermDBA = shortTermDBA
+        self.shortTermUnweighted = shortTermUnweighted
+        self.fastPeakDBA = fastPeakDBA
+        self.fastPeakUnweighted = fastPeakUnweighted
+        self.limiterGRdB = limiterGRdB
+        self.dosePercent = dosePercent
+        self.splMaxDB = splMaxDB
+        self.targetSPLDB = targetSPLDB
+    }
+}
+
+public struct HearingDoseRecord: Codable, Equatable {
+    public var dateKey: String
+    public var dosePercent: Double
+    public var alert80Shown: Bool
+    public var alert100Shown: Bool
+
+    public static func todayDateKey() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df.string(from: Date())
+    }
+
+    public init(
+        dateKey: String = HearingDoseRecord.todayDateKey(),
+        dosePercent: Double = 0.0,
+        alert80Shown: Bool = false,
+        alert100Shown: Bool = false
+    ) {
+        self.dateKey = dateKey
+        self.dosePercent = dosePercent
+        self.alert80Shown = alert80Shown
+        self.alert100Shown = alert100Shown
+    }
+
+    public mutating func rolloverIfNeeded() -> Bool {
+        let today = Self.todayDateKey()
+        if dateKey != today {
+            dateKey = today
+            dosePercent = 0.0
+            alert80Shown = false
+            alert100Shown = false
+            return true
+        }
+        return false
+    }
+
+    public static func load(from path: String = AudioMatrixPaths.defaultHearingDosePath) -> HearingDoseRecord {
+        let resolved = AudioMatrixPaths.expandTilde(path)
+        let today = todayDateKey()
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: resolved)),
+           let decoded = try? JSONDecoder().decode(HearingDoseRecord.self, from: data),
+           decoded.dateKey == today {
+            return decoded
+        }
+        return HearingDoseRecord(dateKey: today)
+    }
+
+    public func save(to path: String = AudioMatrixPaths.defaultHearingDosePath) {
+        let resolved = AudioMatrixPaths.expandTilde(path)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        guard let data = try? encoder.encode(self) else { return }
+        let url = URL(fileURLWithPath: resolved)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 public enum AudioMatrixPaths {
     public static var homeDirectory: String {
         FileManager.default.homeDirectoryForCurrentUser.path
@@ -437,6 +688,14 @@ public enum AudioMatrixPaths {
             return docsConfig
         }
         return "\(appSupportDirectory)/config.json"
+    }
+
+    public static var defaultGearProfilesPath: String {
+        "\(documentsMatrixDirectory)/gear_profiles.json"
+    }
+
+    public static var defaultHearingDosePath: String {
+        "\(documentsMatrixDirectory)/hearing_dose.json"
     }
 
     public static var defaultElementSessionPath: String {
@@ -503,16 +762,30 @@ public struct AudioMatrixConfig: Codable, Equatable {
     public var preferredOutputDevices: [String]
     public var listenTogetherDevices: [String]
     public var builtInDSP: BuiltInDSPSettings
+    public var splConfig: SPLReferenceConfig
+    public var dawBundleIDs: [String]
     public var loopback: LoopbackConfig
     public var element: ElementConfig
     public var appRoutingPresets: [AppRoutingPreset]
+
+    public static let defaultDAWBundleIDs: [String] = [
+        "com.apple.logic10",
+        "com.ableton.live",
+        "com.cockos.reaper",
+        "com.image-line.flstudio",
+        "com.avid.ProTools",
+        "com.steinberg.cubase",
+        "com.presonus.studioone2",
+        "com.apple.garageband10",
+        "com.bitwig.studio"
+    ]
 
     public static var defaultConfigPath: String {
         AudioMatrixPaths.defaultConfigPath
     }
 
     public init(
-        version: String = "2.0.0",
+        version: String = "2.1.0",
         preferredInputDevice: String = "Shure MV7i",
         fallbackInputDevice: String = "MacBook Pro Microphone",
         inputGuardEnabled: Bool = true,
@@ -523,6 +796,8 @@ public struct AudioMatrixConfig: Codable, Equatable {
         preferredOutputDevices: [String] = [],
         listenTogetherDevices: [String] = [],
         builtInDSP: BuiltInDSPSettings = BuiltInDSPSettings(),
+        splConfig: SPLReferenceConfig = SPLReferenceConfig(),
+        dawBundleIDs: [String] = AudioMatrixConfig.defaultDAWBundleIDs,
         loopback: LoopbackConfig = LoopbackConfig(),
         element: ElementConfig = ElementConfig(),
         appRoutingPresets: [AppRoutingPreset] = []
@@ -538,6 +813,8 @@ public struct AudioMatrixConfig: Codable, Equatable {
         self.preferredOutputDevices = preferredOutputDevices
         self.listenTogetherDevices = listenTogetherDevices
         self.builtInDSP = builtInDSP
+        self.splConfig = splConfig
+        self.dawBundleIDs = dawBundleIDs
         self.loopback = loopback
         self.element = element
         self.appRoutingPresets = appRoutingPresets
@@ -545,7 +822,7 @@ public struct AudioMatrixConfig: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.0.0"
+        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.1.0"
         self.preferredInputDevice = try c.decodeIfPresent(String.self, forKey: .preferredInputDevice) ?? "MacBook Pro Microphone"
         self.fallbackInputDevice = try c.decodeIfPresent(String.self, forKey: .fallbackInputDevice) ?? "MacBook Pro Microphone"
         self.inputGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .inputGuardEnabled) ?? true
@@ -556,6 +833,8 @@ public struct AudioMatrixConfig: Codable, Equatable {
         self.preferredOutputDevices = try c.decodeIfPresent([String].self, forKey: .preferredOutputDevices) ?? []
         self.listenTogetherDevices = try c.decodeIfPresent([String].self, forKey: .listenTogetherDevices) ?? []
         self.builtInDSP = try c.decodeIfPresent(BuiltInDSPSettings.self, forKey: .builtInDSP) ?? BuiltInDSPSettings()
+        self.splConfig = try c.decodeIfPresent(SPLReferenceConfig.self, forKey: .splConfig) ?? SPLReferenceConfig()
+        self.dawBundleIDs = try c.decodeIfPresent([String].self, forKey: .dawBundleIDs) ?? Self.defaultDAWBundleIDs
         self.loopback = try c.decodeIfPresent(LoopbackConfig.self, forKey: .loopback) ?? LoopbackConfig()
         self.element = try c.decodeIfPresent(ElementConfig.self, forKey: .element) ?? ElementConfig()
         self.appRoutingPresets = try c.decodeIfPresent([AppRoutingPreset].self, forKey: .appRoutingPresets) ?? []

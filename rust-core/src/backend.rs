@@ -10,6 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::dsp::AmDspEngine;
 use crate::osc::{encode_float_message, slugify_str};
 use crate::ring_buffer::AmRingBuffer;
+use crate::spl::{
+    compute_spl_max, default_dac_presets, default_headphone_presets, equal_spl_master_gain,
+    AmSplTelemetry, DacProfile, HeadphoneProfile, SensitivityUnit,
+};
 use crate::wav::am_wav_write_header;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +321,21 @@ pub struct SystemAudioController {
     pub element_osc_port: u16,
     pub element_slots: Vec<(String, bool)>,
 
+    // SPL Reference & Hearing Protection state
+    pub dacs: Vec<DacProfile>,
+    pub headphones: Vec<HeadphoneProfile>,
+    pub selected_dac_id: String,
+    pub selected_headphone_id: String,
+    pub spl_mode_enabled: bool,
+    pub master_gain_db: f32,
+    pub loudness_enabled: bool,
+    pub loudness_strength: f32,
+    pub ref_spl_db: f64,
+    pub mixing_bypass: bool,
+    pub spl_ceiling_db: f64,
+    pub casual_agc_enabled: bool,
+    pub daw_app_ids: Vec<String>,
+
     #[cfg(target_os = "linux")]
     linux_module_ids: Vec<String>,
 }
@@ -330,6 +349,10 @@ impl Default for SystemAudioController {
 impl SystemAudioController {
     pub fn new() -> Self {
         let kind = NativePlatformBackend.backend_kind();
+        let dacs = default_dac_presets();
+        let headphones = default_headphone_presets();
+        let selected_dac_id = dacs[0].id.clone();
+        let selected_headphone_id = headphones[0].id.clone();
         let mut ctrl = Self {
             backend_kind: kind,
             using_live_os_driver: false,
@@ -357,10 +380,33 @@ impl SystemAudioController {
             element_osc_host: "127.0.0.1".to_string(),
             element_osc_port: 9000,
             element_slots: vec![("SoundID Reference".to_string(), false)],
+            dacs,
+            headphones,
+            selected_dac_id,
+            selected_headphone_id,
+            spl_mode_enabled: false,
+            master_gain_db: -18.0,
+            loudness_enabled: true,
+            loudness_strength: 0.65,
+            ref_spl_db: 80.0,
+            mixing_bypass: false,
+            spl_ceiling_db: 90.0,
+            casual_agc_enabled: false,
+            daw_app_ids: vec![
+                "reaper".to_string(),
+                "ableton".to_string(),
+                "fl64".to_string(),
+                "cubase".to_string(),
+                "studioone".to_string(),
+                "protools".to_string(),
+                "bitwig".to_string(),
+                "ardour".to_string(),
+            ],
             #[cfg(target_os = "linux")]
             linux_module_ids: Vec::new(),
         };
         ctrl.refresh_all();
+        ctrl.sync_spl_to_dsp();
         ctrl
     }
 
@@ -546,6 +592,101 @@ impl SystemAudioController {
             next.limiter_enabled,
         );
         self.dsp_state = next;
+    }
+
+    pub fn current_dac(&self) -> Option<&DacProfile> {
+        self.dacs
+            .iter()
+            .find(|d| d.id == self.selected_dac_id)
+            .or_else(|| self.dacs.first())
+    }
+
+    pub fn current_headphone(&self) -> Option<&HeadphoneProfile> {
+        self.headphones
+            .iter()
+            .find(|h| h.id == self.selected_headphone_id)
+            .or_else(|| self.headphones.first())
+    }
+
+    pub fn current_spl_max_db(&self) -> f64 {
+        let (Some(dac), Some(hp)) = (self.current_dac(), self.current_headphone()) else {
+            return 111.78;
+        };
+        compute_spl_max(
+            dac.v_max,
+            dac.z_out,
+            hp.impedance,
+            hp.sensitivity_value,
+            hp.sensitivity_unit == SensitivityUnit::DbPerMw,
+            hp.cal_offset,
+        )
+    }
+
+    pub fn sync_spl_to_dsp(&mut self) {
+        let spl_max = self.current_spl_max_db();
+        if self.spl_mode_enabled {
+            if let Some(out_id) = self.default_output().map(|d| d.id.clone()) {
+                self.set_device_volume(&out_id, 1.0);
+            }
+        }
+        self.dsp_engine.configure_spl(
+            self.spl_mode_enabled,
+            self.mixing_bypass,
+            spl_max,
+            self.master_gain_db,
+            self.spl_ceiling_db,
+            self.loudness_enabled,
+            self.loudness_strength,
+            self.ref_spl_db,
+            self.casual_agc_enabled,
+        );
+    }
+
+    pub fn set_spl_mode(&mut self, enabled: bool) {
+        self.spl_mode_enabled = enabled;
+        self.sync_spl_to_dsp();
+    }
+
+    pub fn set_master_gain_db(&mut self, gain_db: f32) {
+        let quantized = ((gain_db.clamp(-60.0, 0.0) * 2.0).round() * 0.5).clamp(-60.0, 0.0);
+        self.master_gain_db = quantized;
+        self.sync_spl_to_dsp();
+    }
+
+    pub fn select_dac(&mut self, id: &str) {
+        if self.dacs.iter().any(|d| d.id == id) {
+            let old_spl = self.current_spl_max_db();
+            self.selected_dac_id = id.to_string();
+            let new_spl = self.current_spl_max_db();
+            if self.spl_mode_enabled && new_spl > old_spl {
+                self.master_gain_db =
+                    equal_spl_master_gain(self.master_gain_db as f64, old_spl, new_spl) as f32;
+            }
+            self.sync_spl_to_dsp();
+        }
+    }
+
+    pub fn select_headphone(&mut self, id: &str) {
+        if self.headphones.iter().any(|h| h.id == id) {
+            let old_spl = self.current_spl_max_db();
+            self.selected_headphone_id = id.to_string();
+            let new_spl = self.current_spl_max_db();
+            self.master_gain_db =
+                equal_spl_master_gain(self.master_gain_db as f64, old_spl, new_spl) as f32;
+            self.sync_spl_to_dsp();
+        }
+    }
+
+    pub fn telemetry(&self) -> AmSplTelemetry {
+        self.dsp_engine.telemetry()
+    }
+
+    pub fn is_daw_app(&self, app: &AppAudioStream) -> bool {
+        let low_bin = app.binary_name.to_lowercase();
+        let low_id = app.id.to_lowercase();
+        self.daw_app_ids
+            .iter()
+            .any(|k| low_bin.contains(k) || low_id.contains(k))
     }
 
     pub fn set_app_volume(&mut self, app_id: &str, volume: f32) {
@@ -1697,7 +1838,7 @@ fn windows_query_app_streams() -> Vec<AppAudioStream> {
     apps
 }
 
-const CORE_VERSION_CSTR: &[u8] = b"2.0.0\0";
+const CORE_VERSION_CSTR: &[u8] = b"2.1.0\0";
 
 #[no_mangle]
 pub extern "C" fn am_core_version() -> *const c_char {
@@ -1724,7 +1865,7 @@ mod tests {
 
         unsafe {
             let ver = CStr::from_ptr(am_core_version()).to_str().unwrap();
-            assert_eq!(ver, "2.0.0");
+            assert_eq!(ver, "2.1.0");
 
             let name = CStr::from_ptr(am_platform_backend_name()).to_str().unwrap();
             assert_eq!(name, kind.name());

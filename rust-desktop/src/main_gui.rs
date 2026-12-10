@@ -6,7 +6,8 @@ use eframe::egui::{
 };
 
 use audiomatrix_rust_core::{
-    AppAudioStream, DspPresetSpeaker, DspPresetTone, SystemAudioController,
+    vmax_from_power, AppAudioStream, DacProfile, DspPresetSpeaker, DspPresetTone, HeadphoneProfile,
+    SensitivityUnit, SystemAudioController,
 };
 
 fn main() -> eframe::Result<()> {
@@ -47,6 +48,19 @@ struct AudioMatrixDesktopApp {
     show_app_mixer: bool,
     show_loopback: bool,
     show_external_chain: bool,
+    show_add_gear: bool,
+    add_gear_hp: bool,
+    new_gear_name: String,
+    new_dac_power_mode: bool,
+    new_dac_vmax: f64,
+    new_dac_watts: f64,
+    new_dac_ohms: f64,
+    new_dac_zout: f64,
+    new_hp_impedance: f64,
+    new_hp_unit_mw: bool,
+    new_hp_sensitivity: f64,
+    new_hp_cal: f64,
+    show_unweighted_spl: bool,
     status_flash: Option<String>,
 }
 
@@ -58,6 +72,19 @@ impl AudioMatrixDesktopApp {
             show_app_mixer: false,
             show_loopback: false,
             show_external_chain: false,
+            show_add_gear: false,
+            add_gear_hp: true,
+            new_gear_name: String::new(),
+            new_dac_power_mode: false,
+            new_dac_vmax: 2.0,
+            new_dac_watts: 0.5,
+            new_dac_ohms: 32.0,
+            new_dac_zout: 0.5,
+            new_hp_impedance: 32.0,
+            new_hp_unit_mw: false,
+            new_hp_sensitivity: 106.0,
+            new_hp_cal: 0.0,
+            show_unweighted_spl: false,
             status_flash: None,
         }
     }
@@ -99,16 +126,23 @@ impl AudioMatrixDesktopApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let badge = if self.ctrl.element_host_enabled {
                     "VST3 / AU Host".to_string()
+                } else if self.ctrl.spl_mode_enabled {
+                    if self.ctrl.mixing_bypass {
+                        "Mix Bypass".to_string()
+                    } else {
+                        "SPL Ref".to_string()
+                    }
                 } else if self.ctrl.dsp_state.is_enabled() {
                     self.ctrl.dsp_state.summary_title()
                 } else {
                     self.ctrl.backend_kind.name().to_string()
                 };
-                ui.label(
-                    RichText::new(badge)
-                        .size(10.5)
-                        .color(Color32::from_rgb(10, 132, 255)),
-                );
+                let badge_color = if self.ctrl.spl_mode_enabled && self.ctrl.mixing_bypass {
+                    Color32::from_rgb(255, 159, 10)
+                } else {
+                    Color32::from_rgb(10, 132, 255)
+                };
+                ui.label(RichText::new(badge).size(10.5).color(badge_color));
             });
         });
         ui.add_space(4.0);
@@ -137,19 +171,49 @@ impl AudioMatrixDesktopApp {
                 });
 
                 if selected {
-                    let mut vol = dev.volume;
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        let changed = ui
-                            .add(Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                            .changed();
-                        ui.label(
-                            RichText::new(format!("{}%", (vol * 100.0).round() as i32)).size(10.5),
-                        );
-                        if changed {
-                            self.ctrl.set_device_volume(&dev.id, vol);
-                        }
-                    });
+                    if self.ctrl.spl_mode_enabled {
+                        let mut db = self.ctrl.master_gain_db;
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("DAC 100%")
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(52, 199, 89)),
+                            );
+                            if ui.small_button("-").clicked() {
+                                self.ctrl.set_master_gain_db(db - 0.5);
+                            }
+                            if ui
+                                .add(Slider::new(&mut db, -60.0..=0.0).step_by(0.5).show_value(false))
+                                .changed()
+                            {
+                                self.ctrl.set_master_gain_db(db);
+                            }
+                            if ui.small_button("+").clicked() {
+                                self.ctrl.set_master_gain_db(db + 0.5);
+                            }
+                            ui.label(
+                                RichText::new(format!("{:+.1} dB", self.ctrl.master_gain_db))
+                                    .size(10.5)
+                                    .monospace(),
+                            );
+                        });
+                    } else {
+                        let mut vol = dev.volume;
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            let changed = ui
+                                .add(Slider::new(&mut vol, 0.0..=1.0).show_value(false))
+                                .changed();
+                            ui.label(
+                                RichText::new(format!("{}%", (vol * 100.0).round() as i32))
+                                    .size(10.5),
+                            );
+                            if changed {
+                                self.ctrl.set_device_volume(&dev.id, vol);
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -201,6 +265,309 @@ impl AudioMatrixDesktopApp {
                 );
             });
         }
+    }
+
+    fn render_spl_reference_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let mut spl_on = self.ctrl.spl_mode_enabled;
+            if ui
+                .checkbox(&mut spl_on, RichText::new("SPL Reference").size(12.0).strong())
+                .changed()
+            {
+                self.ctrl.set_spl_mode(spl_on);
+            }
+            if self.ctrl.spl_mode_enabled {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if Self::pill_button(ui, "Gear +", self.show_add_gear).clicked() {
+                        self.show_add_gear = !self.show_add_gear;
+                    }
+                    let mb_fill = if self.ctrl.mixing_bypass {
+                        Color32::from_rgb(255, 159, 10)
+                    } else {
+                        Color32::from_rgb(48, 48, 56)
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Mix Bypass").size(10.5).color(Color32::WHITE))
+                                .fill(mb_fill)
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.mixing_bypass = !self.ctrl.mixing_bypass;
+                        self.ctrl.sync_spl_to_dsp();
+                    }
+                });
+            }
+        });
+
+        if !self.ctrl.spl_mode_enabled {
+            return;
+        }
+        ui.add_space(4.0);
+
+        let tel = self.ctrl.telemetry();
+        let spl_max = self.ctrl.current_spl_max_db();
+        let live_val = if self.show_unweighted_spl {
+            tel.short_term_unweighted
+        } else {
+            tel.short_term_dba
+        };
+        let peak_val = if self.show_unweighted_spl {
+            tel.fast_peak_unweighted
+        } else {
+            tel.fast_peak_dba
+        };
+        let spl_color = if live_val >= 82.0 {
+            Color32::from_rgb(255, 69, 58)
+        } else if live_val >= 75.0 {
+            Color32::from_rgb(255, 159, 10)
+        } else {
+            Color32::from_rgb(52, 199, 89)
+        };
+
+        Self::card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let unit = if self.show_unweighted_spl {
+                    "dB SPL"
+                } else {
+                    "dBA"
+                };
+                if ui
+                    .selectable_label(
+                        false,
+                        RichText::new(format!("{:.1} {}", live_val.max(0.0), unit))
+                            .size(16.0)
+                            .strong()
+                            .monospace()
+                            .color(spl_color),
+                    )
+                    .clicked()
+                {
+                    self.show_unweighted_spl = !self.show_unweighted_spl;
+                }
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Peak {:.1}", peak_val.max(0.0)))
+                                .size(10.0)
+                                .monospace(),
+                        );
+                        let dose_color = if tel.dose_percent >= 80.0 {
+                            Color32::from_rgb(255, 69, 58)
+                        } else {
+                            Color32::from_rgb(174, 174, 184)
+                        };
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("WHO {:.0}%", tel.dose_percent))
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(dose_color),
+                            )
+                            .clicked()
+                        {
+                            self.ctrl.dsp_engine.set_dose_percent(0.0);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "Max {:.1} | Ref {:.0}",
+                            spl_max,
+                            spl_max - 14.0 + self.ctrl.master_gain_db as f64
+                        ))
+                        .size(9.5)
+                        .weak(),
+                    );
+                });
+                if tel.limiter_gr_db < -0.1 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("GR {:.1} dB", tel.limiter_gr_db))
+                                .size(10.0)
+                                .strong()
+                                .color(Color32::from_rgb(255, 69, 58)),
+                        );
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+            let dac_name = self
+                .ctrl
+                .current_dac()
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            let mut sel_dac = self.ctrl.selected_dac_id.clone();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("DAC").size(10.5).weak());
+                ComboBox::from_id_salt("spl_dac_combo")
+                    .selected_text(dac_name)
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        for d in &self.ctrl.dacs {
+                            if ui.selectable_value(&mut sel_dac, d.id.clone(), &d.name).clicked() {
+                                break;
+                            }
+                        }
+                    });
+            });
+            if sel_dac != self.ctrl.selected_dac_id {
+                self.ctrl.select_dac(&sel_dac);
+            }
+
+            let hp_name = self
+                .ctrl
+                .current_headphone()
+                .map(|h| h.name.clone())
+                .unwrap_or_default();
+            let mut sel_hp = self.ctrl.selected_headphone_id.clone();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("HP").size(10.5).weak());
+                ComboBox::from_id_salt("spl_hp_combo")
+                    .selected_text(hp_name)
+                    .width(235.0)
+                    .show_ui(ui, |ui| {
+                        for h in &self.ctrl.headphones {
+                            if ui.selectable_value(&mut sel_hp, h.id.clone(), &h.name).clicked() {
+                                break;
+                            }
+                        }
+                    });
+            });
+            if sel_hp != self.ctrl.selected_headphone_id {
+                self.ctrl.select_headphone(&sel_hp);
+            }
+
+            if self.show_add_gear {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.add_gear_hp, true, "Headphone");
+                    ui.selectable_value(&mut self.add_gear_hp, false, "DAC");
+                });
+                ui.text_edit_singleline(&mut self.new_gear_name);
+                if self.add_gear_hp {
+                    ui.horizontal(|ui| {
+                        ui.label("Z:");
+                        ui.add(egui::DragValue::new(&mut self.new_hp_impedance).speed(1.0));
+                        ui.checkbox(&mut self.new_hp_unit_mw, "dB/mW");
+                        ui.label("Sens:");
+                        ui.add(egui::DragValue::new(&mut self.new_hp_sensitivity).speed(0.5));
+                        if ui.button("Add").clicked() && !self.new_gear_name.trim().is_empty() {
+                            let id = format!("hp_custom_{}", self.ctrl.headphones.len());
+                            self.ctrl.headphones.push(HeadphoneProfile {
+                                id: id.clone(),
+                                name: self.new_gear_name.trim().to_string(),
+                                impedance: self.new_hp_impedance.max(1.0),
+                                sensitivity_unit: if self.new_hp_unit_mw {
+                                    SensitivityUnit::DbPerMw
+                                } else {
+                                    SensitivityUnit::DbPerVrms
+                                },
+                                sensitivity_value: self.new_hp_sensitivity,
+                                cal_offset: self.new_hp_cal,
+                            });
+                            self.ctrl.select_headphone(&id);
+                            self.new_gear_name.clear();
+                            self.show_add_gear = false;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.new_dac_power_mode, "W@Ω");
+                        if self.new_dac_power_mode {
+                            ui.add(egui::DragValue::new(&mut self.new_dac_watts).speed(0.05));
+                            ui.label("@");
+                            ui.add(egui::DragValue::new(&mut self.new_dac_ohms).speed(1.0));
+                        } else {
+                            ui.label("Vrms:");
+                            ui.add(egui::DragValue::new(&mut self.new_dac_vmax).speed(0.1));
+                        }
+                        ui.label("Zout:");
+                        ui.add(egui::DragValue::new(&mut self.new_dac_zout).speed(0.1));
+                        if ui.button("Add").clicked() && !self.new_gear_name.trim().is_empty() {
+                            let vmax = if self.new_dac_power_mode {
+                                vmax_from_power(self.new_dac_watts, self.new_dac_ohms)
+                            } else {
+                                self.new_dac_vmax
+                            };
+                            let id = format!("dac_custom_{}", self.ctrl.dacs.len());
+                            self.ctrl.dacs.push(DacProfile {
+                                id: id.clone(),
+                                name: self.new_gear_name.trim().to_string(),
+                                v_max: vmax.max(0.05),
+                                z_out: self.new_dac_zout.max(0.0),
+                            });
+                            self.ctrl.select_dac(&id);
+                            self.new_gear_name.clear();
+                            self.show_add_gear = false;
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(3.0);
+            let mut changed_spl = false;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.ctrl.mixing_bypass,
+                        egui::Checkbox::new(&mut self.ctrl.loudness_enabled, "ISO 226"),
+                    )
+                    .changed()
+                {
+                    changed_spl = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.ctrl.loudness_enabled && !self.ctrl.mixing_bypass,
+                        Slider::new(&mut self.ctrl.loudness_strength, 0.0..=1.0).show_value(false),
+                    )
+                    .changed()
+                {
+                    changed_spl = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{}%",
+                        (self.ctrl.loudness_strength * 100.0).round() as i32
+                    ))
+                    .size(10.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ceiling").size(10.5));
+                if ui
+                    .add(Slider::new(&mut self.ctrl.spl_ceiling_db, 75.0..=105.0).step_by(1.0))
+                    .changed()
+                {
+                    changed_spl = true;
+                }
+                ui.label(RichText::new("dB").size(10.0).weak());
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.ctrl.mixing_bypass,
+                        egui::Checkbox::new(&mut self.ctrl.casual_agc_enabled, "Casual AGC"),
+                    )
+                    .changed()
+                {
+                    changed_spl = true;
+                }
+                ui.label(RichText::new("Ref SPL").size(10.0).weak());
+                if ui
+                    .add(Slider::new(&mut self.ctrl.ref_spl_db, 70.0..=90.0).step_by(1.0))
+                    .changed()
+                {
+                    changed_spl = true;
+                }
+            });
+            if changed_spl {
+                self.ctrl.sync_spl_to_dsp();
+            }
+        });
     }
 
     fn render_dsp_section(&mut self, ui: &mut egui::Ui) {
@@ -406,6 +773,18 @@ impl AudioMatrixDesktopApp {
                     ui.label(RichText::new(&app.app_name).size(11.5).strong());
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_daw = self.ctrl.is_daw_app(&app);
+                        if Self::pill_button(ui, "DAW", is_daw).clicked() {
+                            let low_id = app.id.to_lowercase();
+                            let low_bin = app.binary_name.to_lowercase();
+                            if is_daw {
+                                self.ctrl
+                                    .daw_app_ids
+                                    .retain(|k| !low_bin.contains(k) && !low_id.contains(k));
+                            } else {
+                                self.ctrl.daw_app_ids.push(low_id);
+                            }
+                        }
                         let mut selected_target = app.target_device_id.clone().unwrap_or_default();
                         let cur_name = outputs
                             .iter()
@@ -675,6 +1054,10 @@ impl eframe::App for AudioMatrixDesktopApp {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(6.0);
+                    self.render_spl_reference_section(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     self.render_dsp_section(ui);
                     ui.add_space(6.0);
                     ui.separator();
@@ -703,7 +1086,7 @@ impl eframe::App for AudioMatrixDesktopApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Rust Core v2.0.0 ({})",
+                                    "Rust Core v2.1.0 ({})",
                                     self.ctrl.backend_kind.name()
                                 ))
                                 .size(10.0)

@@ -12,8 +12,29 @@ extern "C" {
 typedef struct AmDspEngine AmDspEngine;
 typedef struct AmRingBuffer AmRingBuffer;
 
+typedef struct AmSplTelemetry {
+    float short_term_dba;
+    float short_term_unweighted;
+    float fast_peak_dba;
+    float fast_peak_unweighted;
+    float limiter_gr_db;
+    double dose_percent;
+    float spl_max_db;
+    float target_spl_db;
+} AmSplTelemetry;
+
 const char *am_core_version(void);
 const char *am_platform_backend_name(void);
+
+double am_spl_vmax_from_power(double p_watts, double r_load);
+double am_spl_compute_max(
+    double v_max,
+    double z_out,
+    double z_hp,
+    double sens_val,
+    bool is_db_per_mw,
+    double cal_offset
+);
 
 AmDspEngine *am_dsp_create(double sample_rate);
 void am_dsp_destroy(AmDspEngine *ptr);
@@ -29,11 +50,32 @@ void am_dsp_configure(
     float treble_db,
     bool limiter_enabled
 );
+void am_dsp_configure_spl(
+    AmDspEngine *ptr,
+    bool spl_mode_enabled,
+    bool mixing_bypass,
+    double spl_max_db,
+    float master_gain_db,
+    double spl_ceiling_db,
+    bool loudness_enabled,
+    float loudness_strength,
+    double ref_spl_db,
+    bool casual_agc_enabled
+);
 void am_dsp_process_stereo_interleaved(
     AmDspEngine *ptr,
     float *samples,
     size_t frame_count
 );
+void am_dsp_process_dual_bus(
+    AmDspEngine *ptr,
+    float *casual_samples,
+    const float *daw_samples,
+    bool has_daw,
+    size_t frame_count
+);
+void am_dsp_get_telemetry(const AmDspEngine *ptr, AmSplTelemetry *out_telemetry);
+void am_dsp_set_dose_percent(AmDspEngine *ptr, double dose_percent);
 
 AmRingBuffer *am_ring_create(size_t capacity_frames);
 void am_ring_destroy(AmRingBuffer *ptr);

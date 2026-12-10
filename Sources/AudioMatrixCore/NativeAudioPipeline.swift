@@ -120,6 +120,15 @@ public final class NativeAudioPipeline {
     private var globalCaptureDeviceID: AudioObjectID = 0
     private var globalCaptureIOProc: AudioDeviceIOProcID?
 
+    private var dawBundleIDs: Set<String> = Set(AudioMatrixConfig.defaultDAWBundleIDs)
+    private var activeTappedDAWProcessIDs: Set<AudioObjectID> = []
+    private var dawTapID: AudioObjectID = 0
+    private var dawTapAggregateID: AudioObjectID = 0
+    private var dawCaptureDeviceID: AudioObjectID = 0
+    private var dawCaptureIOProc: AudioDeviceIOProcID?
+    private var hasActiveDAWTap: Bool = false
+    private let dawRing = LockFreeAudioRingBuffer(capacityFrames: 32768)
+
     private var primaryOutDeviceID: AudioObjectID = 0
     private var primaryOutIOProc: AudioDeviceIOProcID?
     private let primaryRing = LockFreeAudioRingBuffer(capacityFrames: 32768)
@@ -133,6 +142,9 @@ public final class NativeAudioPipeline {
     // Pre-allocated real-time scratch buffers (max 4096 stereo frames per callback)
     private static let maxIOFrames = 4096
     private let captureScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
+    private let dawCaptureScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
+    private let dawMixScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
+    private let primaryAppScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
     private let primaryScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
     private let secondaryScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
 
@@ -146,6 +158,8 @@ public final class NativeAudioPipeline {
         var outIOProc: AudioDeviceIOProcID?
         var ring = LockFreeAudioRingBuffer(capacityFrames: 16384)
         var volume: Float = 1.0
+        var isDAW: Bool = false
+        var feedViaPrimaryOutput: Bool = false
         let captureScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
         let outScratch = UnsafeMutablePointer<Float>.allocate(capacity: maxIOFrames * 2)
 
@@ -161,6 +175,8 @@ public final class NativeAudioPipeline {
 
     private var appRoutes: [String: AppTapRoute] = [:]
     private var appMixerStates: [String: AppMixerState] = [:]
+    private var primaryAppRoutesSnapshot: [AppTapRoute] = []
+    private var primaryAppSnapshotLock = os_unfair_lock_s()
     private let stateLock = NSLock()
 
     // Live Virtual Mic Loopback handles (non-muting global tap + optional mic -> virtual input bus)
@@ -226,6 +242,9 @@ public final class NativeAudioPipeline {
         stopGlobalPipeline()
         stopAllAppRoutes()
         captureScratch.deallocate()
+        dawCaptureScratch.deallocate()
+        dawMixScratch.deallocate()
+        primaryAppScratch.deallocate()
         primaryScratch.deallocate()
         secondaryScratch.deallocate()
         loopbackCapScratch.deallocate()
@@ -249,12 +268,14 @@ public final class NativeAudioPipeline {
         primaryOutputUID: String,
         secondaryOutputUID: String? = nil,
         virtualBusFallbackName: String = "BlackHole 2ch",
-        dspSettings: BuiltInDSPSettings
+        dspSettings: BuiltInDSPSettings,
+        dawBundleIDs: Set<String> = Set(AudioMatrixConfig.defaultDAWBundleIDs)
     ) -> NativePipelineStatus {
         stateLock.lock()
         defer { stateLock.unlock() }
 
         stopGlobalPipelineLocked()
+        self.dawBundleIDs = dawBundleIDs
         dspEngine.updateSettings(dspSettings)
 
         let coreAudio = CoreAudioManager.shared
@@ -267,6 +288,7 @@ public final class NativeAudioPipeline {
         dspEngine.setSampleRate(48000.0)
         dspEngine.resetState()
         primaryRing.reset()
+        dawRing.reset()
         secondaryRing.reset()
 
         var secondaryDev: AudioDeviceInfo? = nil
@@ -276,9 +298,10 @@ public final class NativeAudioPipeline {
         }
         hasSecondaryOutput = (secondaryDev != nil)
 
-        // Attempt 1: Native macOS 14.2+ Global Process Tap excluding our own process
+        // Attempt 1: Native macOS 14.2+ Global Process Tap excluding our own process + DAWs
         if #available(macOS 14.2, *), startGlobalProcessTapCapture(targetOutputUID: primaryOutputUID) {
             if startOutputPlayback(primary: primaryDev, secondary: secondaryDev) {
+                attachPrimaryAppRoutesLocked(primaryDeviceID: primaryDev.id)
                 status = .runningProcessTap
                 return status
             }
@@ -290,6 +313,7 @@ public final class NativeAudioPipeline {
             $0.hasInput && $0.name.localizedCaseInsensitiveContains(virtualBusFallbackName)
         }) {
             if startDeviceCapture(deviceID: busDev.id) && startOutputPlayback(primary: primaryDev, secondary: secondaryDev) {
+                attachPrimaryAppRoutesLocked(primaryDeviceID: primaryDev.id)
                 status = .runningVirtualBus
                 return status
             }
@@ -300,6 +324,57 @@ public final class NativeAudioPipeline {
         return status
     }
 
+    public func setDAWBundleIDs(_ bundleIDs: Set<String>) -> Bool {
+        stateLock.lock()
+        self.dawBundleIDs = bundleIDs
+        for (id, route) in appRoutes {
+            route.isDAW = bundleIDs.contains(id)
+        }
+        let currentDAWs = collectActiveDAWProcessIDsLocked()
+        let dawChanged = (status == .runningProcessTap && currentDAWs != activeTappedDAWProcessIDs)
+        stateLock.unlock()
+        return dawChanged
+    }
+
+    public func needsDAWTapRefresh(dawBundleIDs: Set<String>) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        self.dawBundleIDs = dawBundleIDs
+        guard status == .runningProcessTap else { return false }
+        return collectActiveDAWProcessIDsLocked() != activeTappedDAWProcessIDs
+    }
+
+    private func collectActiveDAWProcessIDsLocked() -> Set<AudioObjectID> {
+        let coreAudio = CoreAudioManager.shared
+        var ids = Set<AudioObjectID>()
+        for bundleID in dawBundleIDs {
+            for procID in coreAudio.processObjectIDs(forBundleID: bundleID) {
+                ids.insert(procID)
+            }
+        }
+        return ids
+    }
+
+    private func attachPrimaryAppRoutesLocked(primaryDeviceID: AudioObjectID) {
+        for (bundleID, route) in appRoutes where route.outDeviceID == primaryDeviceID && !route.feedViaPrimaryOutput {
+            if let outProc = route.outIOProc {
+                _ = AudioDeviceStop(route.outDeviceID, outProc)
+                _ = AudioDeviceDestroyIOProcID(route.outDeviceID, outProc)
+                route.outIOProc = nil
+            }
+            route.feedViaPrimaryOutput = true
+            route.isDAW = dawBundleIDs.contains(bundleID)
+        }
+        rebuildPrimaryAppRoutesSnapshotLocked()
+    }
+
+    private func rebuildPrimaryAppRoutesSnapshotLocked() {
+        let primaryRoutes = appRoutes.values.filter { $0.feedViaPrimaryOutput }
+        os_unfair_lock_lock(&primaryAppSnapshotLock)
+        primaryAppRoutesSnapshot = primaryRoutes
+        os_unfair_lock_unlock(&primaryAppSnapshotLock)
+    }
+
     public func stopGlobalPipeline() {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -307,6 +382,31 @@ public final class NativeAudioPipeline {
     }
 
     private func stopGlobalPipelineLocked() {
+        os_unfair_lock_lock(&primaryAppSnapshotLock)
+        primaryAppRoutesSnapshot = []
+        os_unfair_lock_unlock(&primaryAppSnapshotLock)
+        for route in appRoutes.values {
+            route.feedViaPrimaryOutput = false
+        }
+
+        if let ioProc = dawCaptureIOProc, dawCaptureDeviceID != 0 {
+            _ = AudioDeviceStop(dawCaptureDeviceID, ioProc)
+            _ = AudioDeviceDestroyIOProcID(dawCaptureDeviceID, ioProc)
+        }
+        dawCaptureIOProc = nil
+        dawCaptureDeviceID = 0
+        hasActiveDAWTap = false
+        activeTappedDAWProcessIDs.removeAll()
+
+        if dawTapAggregateID != 0 {
+            _ = AudioHardwareDestroyAggregateDevice(dawTapAggregateID)
+            dawTapAggregateID = 0
+        }
+        if #available(macOS 14.2, *), dawTapID != 0 {
+            _ = AudioHardwareDestroyProcessTap(dawTapID)
+            dawTapID = 0
+        }
+
         if let ioProc = globalCaptureIOProc, globalCaptureDeviceID != 0 {
             _ = AudioDeviceStop(globalCaptureDeviceID, ioProc)
             _ = AudioDeviceDestroyIOProcID(globalCaptureDeviceID, ioProc)
@@ -349,6 +449,8 @@ public final class NativeAudioPipeline {
         if let selfObj = coreAudio.processObjectID(forPID: selfPID) {
             excludeObjects.append(selfObj)
         }
+        let dawObjects = collectActiveDAWProcessIDsLocked()
+        excludeObjects.append(contentsOf: dawObjects)
 
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeObjects)
         tapDesc.name = "AudioMatrix Global DSP Tap"
@@ -387,7 +489,72 @@ public final class NativeAudioPipeline {
         }
         globalTapAggregateID = aggID
 
-        return startDeviceCapture(deviceID: aggID)
+        guard startDeviceCapture(deviceID: aggID) else {
+            return false
+        }
+
+        if !dawObjects.isEmpty {
+            _ = startDAWProcessTapCapture(processObjectIDs: dawObjects)
+        }
+        activeTappedDAWProcessIDs = dawObjects
+        return true
+    }
+
+    @available(macOS 14.2, *)
+    private func startDAWProcessTapCapture(processObjectIDs: Set<AudioObjectID>) -> Bool {
+        let tapDesc = CATapDescription(stereoMixdownOfProcesses: Array(processObjectIDs))
+        tapDesc.name = "AudioMatrix DAW Direct Tap"
+        tapDesc.uuid = UUID()
+        tapDesc.isPrivate = true
+        tapDesc.muteBehavior = .mutedWhenTapped
+
+        var tapID: AudioObjectID = 0
+        guard AudioHardwareCreateProcessTap(tapDesc, &tapID) == noErr, tapID != 0 else {
+            return false
+        }
+
+        let aggUID = "com.audiomatrix.tap.daw.\(UUID().uuidString)"
+        let aggDesc: [String: Any] = [
+            kAudioAggregateDeviceNameKey as String: "AudioMatrix DAW Direct Aggregate",
+            kAudioAggregateDeviceUIDKey as String: aggUID,
+            kAudioAggregateDeviceTapListKey as String: [
+                [
+                    kAudioSubTapUIDKey as String: tapDesc.uuid.uuidString,
+                    kAudioSubTapDriftCompensationKey as String: 1
+                ]
+            ],
+            kAudioAggregateDeviceIsPrivateKey as String: 1,
+            kAudioAggregateDeviceTapAutoStartKey as String: 1
+        ]
+
+        var aggID: AudioObjectID = 0
+        guard AudioHardwareCreateAggregateDevice(aggDesc as CFDictionary, &aggID) == noErr, aggID != 0 else {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            return false
+        }
+
+        var ioProcID: AudioDeviceIOProcID?
+        let status = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggID, nil) { [weak self] _, inInputData, _, _, _ in
+            guard let self else { return }
+            let bufList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+            let frameCount = Self.extractStereoInterleaved(from: bufList, into: self.dawCaptureScratch, maxFrames: Self.maxIOFrames)
+            if frameCount > 0 {
+                self.dawRing.write(from: self.dawCaptureScratch, frameCount: frameCount)
+            }
+        }
+        guard status == noErr, let createdProc = ioProcID, AudioDeviceStart(aggID, createdProc) == noErr else {
+            if let createdProc = ioProcID { _ = AudioDeviceDestroyIOProcID(aggID, createdProc) }
+            _ = AudioHardwareDestroyAggregateDevice(aggID)
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            return false
+        }
+
+        dawTapID = tapID
+        dawTapAggregateID = aggID
+        dawCaptureDeviceID = aggID
+        dawCaptureIOProc = createdProc
+        hasActiveDAWTap = true
+        return true
     }
 
     private func startDeviceCapture(deviceID: AudioObjectID) -> Bool {
@@ -398,13 +565,7 @@ public final class NativeAudioPipeline {
             let frameCount = Self.extractStereoInterleaved(from: bufList, into: self.captureScratch, maxFrames: Self.maxIOFrames)
             guard frameCount > 0 else { return }
 
-            let bufPtr = UnsafeMutableBufferPointer(start: self.captureScratch, count: frameCount * 2)
-            self.dspEngine.processStereoInterleaved(bufPtr, frameCount: frameCount)
-
             self.primaryRing.write(from: self.captureScratch, frameCount: frameCount)
-            if self.hasSecondaryOutput {
-                self.secondaryRing.write(from: self.captureScratch, frameCount: frameCount)
-            }
         }
         guard status == noErr, let createdProc = ioProcID else {
             return false
@@ -422,7 +583,7 @@ public final class NativeAudioPipeline {
     }
 
     private func startOutputPlayback(primary: AudioDeviceInfo, secondary: AudioDeviceInfo?) -> Bool {
-        // Primary Output IOProc
+        // Primary Output IOProc (sums Casual bus + DAW Direct bus + Primary App Mixer taps -> Unified Rust DSP + SPL Limiter + SPL Meter)
         var pProc: AudioDeviceIOProcID?
         let pCreate = AudioDeviceCreateIOProcIDWithBlock(&pProc, primary.id, nil) { [weak self] _, _, _, outOutputData, _ in
             guard let self = self else { return }
@@ -430,9 +591,44 @@ public final class NativeAudioPipeline {
             let frameCount = Self.frameCount(of: outList, maxFrames: Self.maxIOFrames)
             guard frameCount > 0 else { return }
 
+            let sampleCount = frameCount * 2
             _ = self.primaryRing.readOrZero(into: self.primaryScratch, frameCount: frameCount)
+
+            var hasDAWAudio = self.hasActiveDAWTap
+            if hasDAWAudio {
+                _ = self.dawRing.readOrZero(into: self.dawMixScratch, frameCount: frameCount)
+            } else {
+                for i in 0..<sampleCount { self.dawMixScratch[i] = 0.0 }
+            }
+
+            if os_unfair_lock_trylock(&self.primaryAppSnapshotLock) {
+                let routes = self.primaryAppRoutesSnapshot
+                for route in routes {
+                    _ = route.ring.readOrZero(into: self.primaryAppScratch, frameCount: frameCount)
+                    let appGain = route.volume
+                    if appGain > 0.0001 {
+                        if route.isDAW { hasDAWAudio = true }
+                        let target = route.isDAW ? self.dawMixScratch : self.primaryScratch
+                        for i in 0..<sampleCount {
+                            target[i] += self.primaryAppScratch[i] * appGain
+                        }
+                    }
+                }
+                os_unfair_lock_unlock(&self.primaryAppSnapshotLock)
+            }
+
+            self.dspEngine.processDualBusStereoInterleaved(
+                casual: self.primaryScratch,
+                dawDirect: hasDAWAudio ? UnsafePointer(self.dawMixScratch) : nil,
+                frameCount: frameCount
+            )
+
             let gain = self.primarySoftwareGain
             Self.writeStereoInterleaved(from: self.primaryScratch, frameCount: frameCount, gain: gain, into: outList)
+
+            if self.hasSecondaryOutput {
+                self.secondaryRing.write(from: self.primaryScratch, frameCount: frameCount)
+            }
         }
         guard pCreate == noErr, let createdPrimary = pProc, AudioDeviceStart(primary.id, createdPrimary) == noErr else {
             if let created = pProc { _ = AudioDeviceDestroyIOProcID(primary.id, created) }
@@ -530,6 +726,7 @@ public final class NativeAudioPipeline {
         route.tapAggregateID = aggID
         route.outDeviceID = targetDev.id
         route.volume = max(0.0, min(2.0, volume))
+        route.isDAW = dawBundleIDs.contains(bundleID)
 
         var capProc: AudioDeviceIOProcID?
         let capCreate = AudioDeviceCreateIOProcIDWithBlock(&capProc, aggID, nil) { _, inInputData, _, _, _ in
@@ -546,6 +743,14 @@ public final class NativeAudioPipeline {
             return false
         }
         route.captureIOProc = createdCap
+
+        let routeThroughPrimary = (globalCaptureDeviceID != 0 && targetDev.id == primaryOutDeviceID && !targetDev.isVirtual)
+        if routeThroughPrimary {
+            route.feedViaPrimaryOutput = true
+            appRoutes[bundleID] = route
+            rebuildPrimaryAppRoutesSnapshotLocked()
+            return true
+        }
 
         var outProc: AudioDeviceIOProcID?
         let outCreate = AudioDeviceCreateIOProcIDWithBlock(&outProc, targetDev.id, nil) { _, _, _, outOutputData, _ in
@@ -1505,6 +1710,9 @@ public final class NativeAudioPipeline {
 
     private func removeAppRouteLocked(bundleID: String) {
         guard let route = appRoutes.removeValue(forKey: bundleID) else { return }
+        if route.feedViaPrimaryOutput {
+            rebuildPrimaryAppRoutesSnapshotLocked()
+        }
         if let capProc = route.captureIOProc {
             _ = AudioDeviceStop(route.tapAggregateID, capProc)
             _ = AudioDeviceDestroyIOProcID(route.tapAggregateID, capProc)

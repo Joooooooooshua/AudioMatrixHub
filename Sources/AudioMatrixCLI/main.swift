@@ -3,14 +3,21 @@ import AudioMatrixCore
 
 func printUsage() {
     print("""
-    AudioMatrix CLI (v2.0)
+    AudioMatrix CLI (v2.1)
     Usage:
-      audiomatrix status                                  Show current I/O devices, volume, DSP & plugin slots
+      audiomatrix status                                  Show current I/O devices, volume, DSP, SPL & plugin slots
       audiomatrix input <DeviceName>                      Switch and lock default input device
       audiomatrix output <DeviceName>                     Switch default output device
       audiomatrix volume <DeviceName> <0-100>             Set hardware output volume percentage
       audiomatrix speaker <off|nearfield|studio|stage>    Set built-in speaker/room simulation mode
       audiomatrix tone <off|warm|clear|bass|vshape>       Set built-in EQ tone profile (coexists with speaker)
+      audiomatrix spl <on|off>                            Toggle calibrated SPL Reference & Hearing Guard mode
+      audiomatrix dac <DAC_ID>                            Select DAC profile ID from gear_profiles.json
+      audiomatrix headphone <HP_ID>                       Select headphone profile ID (auto Equal-SPL trim)
+      audiomatrix master-db <-60..0>                      Set calibrated 32-bit float master gain in dB
+      audiomatrix mix-bypass <on|off>                     Bypass ISO 226 & Tone EQ while keeping SPL Meter & Limiter
+      audiomatrix loudness <on|off> [0-100]               Configure ISO 226:2023 dynamic loudness strength
+      audiomatrix ceiling <75-105>                        Set Brickwall SPL ceiling (dB SPL)
       audiomatrix dsp <on|off> [OutputDeviceName]         Toggle external Element VST3/AU host routing
       audiomatrix listen-together <on|off> [DevA] [DevB]  Toggle drift-corrected dual audio output
       audiomatrix slots                                   List active Element (.els) plugin slots
@@ -23,7 +30,7 @@ func printUsage() {
       audiomatrix reset-apps                              Reset all app mixer volumes, mutes, & routes to default
       audiomatrix record <seconds> [outputPath.wav]       Record internal system audio to 48kHz Float32 WAV
       audiomatrix install-deps                            Install optional BlackHole 2ch, Element, & switchaudio-osx
-      audiomatrix self-test                               Run automated test suite (6 suites)
+      audiomatrix self-test                               Run automated test suite (7 suites)
     """)
 }
 
@@ -35,10 +42,10 @@ func check(_ condition: Bool, _ message: String) {
 }
 
 func runSelfTests() throws {
-    print("Running AudioMatrix v2.0 self-test suite...")
+    print("Running AudioMatrix v2.1 self-test suite...")
 
     // Test 1: Rust Core FFI, Slugify, OSC Binary Encoding & Decoding
-    check(BuiltInDSPEngine.rustCoreVersion == "2.0.0", "Rust core version mismatch")
+    check(BuiltInDSPEngine.rustCoreVersion == "2.1.0", "Rust core version mismatch")
     check(BuiltInDSPEngine.platformBackendName == "macos-coreaudio", "Rust platform backend mismatch")
     check(PluginSlot.slugify("Waves NX") == "waves-nx", "Slugify Waves NX failed")
     check(PluginSlot.slugify("SoundID Reference") == "soundid-reference", "Slugify SoundID failed")
@@ -54,7 +61,7 @@ func runSelfTests() throws {
 
     let decoded = OSCClient.decodeFloatMessage(msgData)
     check(decoded?.address == "/element/node/waves-nx/bypass" && decoded?.value == 1.0, "OSC float decode failed")
-    print("  [PASS] 1/6: Element OSC slugify, binary encoding & bidirectional decoding")
+    print("  [PASS] 1/7: Element OSC slugify, binary encoding & bidirectional decoding")
 
     // Test 2: Built-in Orthogonal DSP Engine (Speaker Sim + Tone EQ combined, Limiter, NaN safety)
     var combinedSettings = BuiltInDSPSettings(speakerMode: .studio, eqProfile: .vShape)
@@ -91,7 +98,7 @@ func runSelfTests() throws {
         check(sample.isFinite, "DSP did not sanitize NaN/Inf sample")
         check(abs(sample) <= 1.0, "Soft-knee limiter failed to clamp sample <= 1.0 (got \(sample))")
     }
-    print("  [PASS] 2/6: Built-in DSP engine (ITD/ILD crossfeed, room reflections, limiter & NaN guard)")
+    print("  [PASS] 2/7: Built-in DSP engine (ITD/ILD crossfeed, room reflections, limiter & NaN guard)")
 
     // Test 3: Lock-Free SPSC Audio Ring Buffer (Sequential, Wrap-Around & Zero-Padding)
     let ring = LockFreeAudioRingBuffer(capacityFrames: 256)
@@ -123,7 +130,7 @@ func runSelfTests() throws {
     check(readB[0] == 120.0 && readB[59 * 2] == 179.0, "Ring buffer tail A mismatch")
     check(readB[60 * 2] == 1000.0 && readB[209 * 2] == 1149.0 && readB[209 * 2 + 1] == 2149.0, "Ring buffer wrapped B mismatch")
     check(readB[210 * 2] == 0.0 && readB[239 * 2 + 1] == 0.0, "Ring buffer underrun zero-padding failed")
-    print("  [PASS] 3/6: Lock-free SPSC ring buffer (sequential, wrap-around & zero-pad)")
+    print("  [PASS] 3/7: Lock-free SPSC ring buffer (sequential, wrap-around & zero-pad)")
 
     // Test 4: Portable Element XML Slot Parsing, Dynamic Insertion & Arc Healing Removal
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -147,7 +154,7 @@ func runSelfTests() throws {
     try manager.removePluginSlot(nodeId: addedSlot.nodeId, fromBus: .input)
     let afterRemove = manager.loadSlotsFromSession().filter { $0.bus == .input }
     check(afterRemove.count == initialInputCount, "Expected original input slot count after removal")
-    print("  [PASS] 4/6: Element (.els) portable template, dynamic slot insertion & arc healing")
+    print("  [PASS] 4/7: Element (.els) portable template, dynamic slot insertion & arc healing")
 
     // Test 5: CoreAudio Device Enumeration & Volume Query
     let devices = CoreAudioManager.shared.listDevices()
@@ -155,7 +162,7 @@ func runSelfTests() throws {
         check(dev.volume >= 0.0 && dev.volume <= 1.0, "Device volume out of normalized range for \(dev.name)")
     }
     _ = manager.scanInstalledPlugins()
-    print("  [PASS] 5/6: CoreAudio enumeration (\(devices.count) devices) & volume inspection")
+    print("  [PASS] 5/7: CoreAudio enumeration (\(devices.count) devices) & volume inspection")
 
     // Test 6: WAV Recorder Header & Output-Stage Mixer State Reset
     let wavHeader = NativeAudioPipeline.writeWAVHeader(sampleRate: 48000, channels: 2, dataByteSize: 384000)
@@ -193,14 +200,64 @@ func runSelfTests() throws {
         NativeAudioPipeline.shared.stopLoopback()
         let afterStop = CoreAudioManager.shared.device(withUID: CoreAudioManager.builtInVirtualMicUID)
         check(afterStop == nil, "AudioMatrix Virtual Mic must be destroyed after stopLoopback()")
-        print("  [PASS] 6/6: Internal WAV recorder header, mixer reset & built-in AudioMatrix Virtual Mic")
+        print("  [PASS] 6/7: Internal WAV recorder header, mixer reset & built-in AudioMatrix Virtual Mic")
     } else if ProcessInfo.processInfo.environment["CI"] != nil {
-        print("  [PASS] 6/6: Internal WAV recorder header & mixer reset (virtual mic tap skipped in headless CI)")
+        print("  [PASS] 6/7: Internal WAV recorder header & mixer reset (virtual mic tap skipped in headless CI)")
     } else {
         check(false, "Failed to start built-in AudioMatrix Virtual Mic loopback")
     }
 
-    print("All 6 self-test suites passed.")
+    // Test 7: SPL Calibration Physics, Equal-SPL Gain Drop, ISO 226, Dual-Bus DAW Bypass & Lookahead SPL Limiter
+    let gear = GearProfileLibrary()
+    let sk02Low = gear.dacs[0]
+    let hd550 = gear.headphones[0]
+    let aria2 = gear.headphones[3]
+    let splHD = BuiltInDSPEngine.computeSPLMax(dac: sk02Low, headphone: hd550)
+    let splAria = BuiltInDSPEngine.computeSPLMax(dac: sk02Low, headphone: aria2)
+    check(abs(splHD - 111.78) < 0.2, "HD550 SPLmax expected ~111.78 dB, got \(splHD)")
+    check(abs(splAria - 126.97) < 0.2, "Aria2 SPLmax expected ~126.97 dB, got \(splAria)")
+    check(abs(BuiltInDSPEngine.vMaxFromPower(watts: 0.25, loadOhms: 36.0) - 3.0) < 1e-6, "Power-to-Vmax conversion failed")
+
+    let nextMaster = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: -18.0, oldSPLMax: splHD, newSPLMax: splAria)
+    check(abs(nextMaster - (-33.5)) < 0.01, "Equal-SPL switch compensation mismatch: got \(nextMaster)")
+
+    let splDSP = BuiltInDSPEngine(sampleRate: 48000.0, settings: BuiltInDSPSettings(speakerMode: .off, eqProfile: .bassBoost))
+    let splCfg = SPLReferenceConfig(
+        enabled: true,
+        selectedDACId: sk02Low.id,
+        selectedHeadphoneId: hd550.id,
+        masterGainDB: 0.0,
+        loudnessEnabled: false,
+        loudnessStrength: 0.65,
+        refSPLdB: 80.0,
+        mixingBypass: true,
+        ceilingDB: 88.0,
+        casualAGCEnabled: false
+    )
+    splDSP.updateSPLConfig(splCfg, splMaxDB: splHD)
+
+    let nFrames = 2048
+    var casualSine = [Float](repeating: 0.0, count: nFrames * 2)
+    var dawSine = [Float](repeating: 0.0, count: nFrames * 2)
+    for i in 0..<nFrames {
+        let phase = Float(i) * 2.0 * Float.pi * 1000.0 / 48000.0
+        casualSine[i * 2] = 0.0
+        casualSine[i * 2 + 1] = 0.0
+        dawSine[i * 2] = 0.9 * sin(phase)
+        dawSine[i * 2 + 1] = 0.9 * sin(phase)
+    }
+    casualSine.withUnsafeMutableBufferPointer { cPtr in
+        dawSine.withUnsafeBufferPointer { dPtr in
+            splDSP.processDualBusStereoInterleaved(casual: cPtr.baseAddress!, dawDirect: dPtr.baseAddress!, frameCount: nFrames)
+        }
+    }
+    let tailPeak = casualSine.suffix(512 * 2).map { abs($0) }.max() ?? 1.0
+    check(tailPeak <= 0.075, "Brickwall Lookahead SPL Limiter did not clamp 0.9 sine down to 88 dB SPL ceiling (peak \(tailPeak))")
+    let snap = splDSP.readTelemetry()
+    check(snap.shortTermDBA > 65.0 && snap.limiterGRdB < -5.0, "SPL Telemetry / GR meter invalid: dBA=\(snap.shortTermDBA), gr=\(snap.limiterGRdB)")
+    print("  [PASS] 7/7: SPL calibration, Equal-SPL compensation, DAW dual-bus & brickwall ceiling limiter")
+
+    print("All 7 self-test suites passed.")
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -223,10 +280,16 @@ case "status":
     let slots = xmlManager.loadSlotsFromSession()
     let hal = coreAudio.listInstalledHALDrivers()
 
+    let gear = GearProfileLibrary.load()
+    let curDAC = gear.dacs.first(where: { $0.id == config.splConfig.selectedDACId }) ?? gear.dacs[0]
+    let curHP = gear.headphones.first(where: { $0.id == config.splConfig.selectedHeadphoneId }) ?? gear.headphones[0]
+    let splMax = BuiltInDSPEngine.computeSPLMax(dac: curDAC, headphone: curHP)
+
     print("AudioMatrix Rust Core : v\(BuiltInDSPEngine.rustCoreVersion) [\(BuiltInDSPEngine.platformBackendName)]")
     print("Default Input  : \(curIn?.name ?? "Unknown") (\(Int((curIn?.sampleRate ?? 0)/1000))kHz) | BT Mic Guard: \(config.inputGuardEnabled ? "On (\(config.preferredInputDevice))" : "Off")")
     print("Default Output : \(curOut?.name ?? "Unknown") (\(Int((curOut?.sampleRate ?? 0)/1000))kHz) | Vol: \(Int(((curOut?.volume ?? 1.0) * 100).rounded()))% | Dual Output: \(coreAudio.isListenTogetherActive() ? "Active" : "Off")")
     print("Built-in Sound : \(config.builtInDSP.summaryTitle) (Crossfeed: \(Int(config.builtInDSP.crossfeedAmount * 100))%, Room: \(Int(config.builtInDSP.roomAmbience * 100))%, EQ: \(String(format: "%+.1f/%+.1f/%+.1f dB", config.builtInDSP.bassTiltDB, config.builtInDSP.midTiltDB, config.builtInDSP.trebleTiltDB)))")
+    print("SPL Reference  : \(config.splConfig.enabled ? "On" : "Off") | \(curDAC.name) + \(curHP.name) (SPLmax \(String(format: "%.1f", splMax)) dB) | Master \(String(format: "%+.1f", config.splConfig.masterGainDB)) dB | Ceiling \(Int(config.splConfig.ceilingDB.rounded())) dB | MixBypass: \(config.splConfig.mixingBypass ? "On" : "Off")")
 
     print("\nElement Plugin Slots:")
     for bus in AudioBusType.allCases {
@@ -336,6 +399,77 @@ case "tone":
     mutableCfg.builtInDSP.applyEQProfile(profile)
     try? mutableCfg.save()
     print("Saved EQ Tone Profile: \(profile.title) (\(profile.subtitle)) | Active Sound: \(mutableCfg.builtInDSP.summaryTitle)")
+
+case "spl":
+    guard args.count >= 2 else { print("Usage: audiomatrix spl <on|off>"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.enabled = (args[1].lowercased() == "on")
+    try? nextCfg.save()
+    print("SPL Reference Mode set to: \(nextCfg.splConfig.enabled ? "On" : "Off")")
+
+case "dac":
+    let gear = GearProfileLibrary.load()
+    guard args.count >= 2 else {
+        print("Available DAC IDs:")
+        for d in gear.dacs { print("  \(d.id) : \(d.name) (Vmax=\(d.vMax)V, Zout=\(d.zOut)Ω)") }
+        exit(0)
+    }
+    guard gear.dacs.contains(where: { $0.id == args[1] }) else { print("DAC ID not found: \(args[1])"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.selectedDACId = args[1]
+    try? nextCfg.save()
+    print("Selected DAC profile: \(args[1])")
+
+case "headphone":
+    let gear = GearProfileLibrary.load()
+    guard args.count >= 2 else {
+        print("Available Headphone IDs:")
+        for h in gear.headphones { print("  \(h.id) : \(h.name) (\(h.impedance)Ω, \(h.sensitivityValue) \(h.sensitivityUnit.rawValue))") }
+        exit(0)
+    }
+    guard let newHP = gear.headphones.first(where: { $0.id == args[1] }) else { print("Headphone ID not found: \(args[1])"); exit(1) }
+    var nextCfg = config
+    let dac = gear.dacs.first(where: { $0.id == config.splConfig.selectedDACId }) ?? gear.dacs[0]
+    let oldHP = gear.headphones.first(where: { $0.id == config.splConfig.selectedHeadphoneId }) ?? gear.headphones[0]
+    let oldMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: oldHP)
+    let newMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: newHP)
+    if nextCfg.splConfig.enabled {
+        nextCfg.splConfig.masterGainDB = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: nextCfg.splConfig.masterGainDB, oldSPLMax: oldMax, newSPLMax: newMax)
+    }
+    nextCfg.splConfig.selectedHeadphoneId = newHP.id
+    try? nextCfg.save()
+    print("Selected Headphone: \(newHP.name) | Master Gain: \(String(format: "%+.1f", nextCfg.splConfig.masterGainDB)) dB")
+
+case "master-db":
+    guard args.count >= 2, let db = Float(args[1]) else { print("Usage: audiomatrix master-db <-60..0>"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.masterGainDB = max(-60.0, min(0.0, (db * 2.0).rounded() * 0.5))
+    try? nextCfg.save()
+    print("Master Gain set to: \(String(format: "%+.1f", nextCfg.splConfig.masterGainDB)) dB")
+
+case "mix-bypass":
+    guard args.count >= 2 else { print("Usage: audiomatrix mix-bypass <on|off>"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.mixingBypass = (args[1].lowercased() == "on")
+    try? nextCfg.save()
+    print("Mixing Bypass set to: \(nextCfg.splConfig.mixingBypass ? "On" : "Off")")
+
+case "loudness":
+    guard args.count >= 2 else { print("Usage: audiomatrix loudness <on|off> [0-100]"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.loudnessEnabled = (args[1].lowercased() == "on")
+    if args.count >= 3, let pct = Float(args[2]) {
+        nextCfg.splConfig.loudnessStrength = max(0.0, min(1.0, pct / 100.0))
+    }
+    try? nextCfg.save()
+    print("ISO 226 Loudness: \(nextCfg.splConfig.loudnessEnabled ? "On" : "Off") (\(Int((nextCfg.splConfig.loudnessStrength * 100).rounded()))%)")
+
+case "ceiling":
+    guard args.count >= 2, let ceiling = Double(args[1]) else { print("Usage: audiomatrix ceiling <75-105>"); exit(1) }
+    var nextCfg = config
+    nextCfg.splConfig.ceilingDB = max(75.0, min(105.0, ceiling.rounded()))
+    try? nextCfg.save()
+    print("SPL Ceiling set to: \(Int(nextCfg.splConfig.ceilingDB.rounded())) dB SPL")
 
 case "dsp":
     guard args.count >= 2 else { print("Usage: audiomatrix dsp <on|off> [OutputDeviceName]"); exit(1) }

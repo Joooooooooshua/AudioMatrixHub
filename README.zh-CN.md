@@ -14,7 +14,7 @@
 curl -fsSL https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/scripts/install.sh | bash
 ```
 
-也可以去 [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest) 下载 `AudioMatrixHub-v2.1.0-macOS-arm64.zip`，解压后直接双击 **`Install AudioMatrixHub.command`**（会自动清除系统隔离标记、安装到 `/Applications/AudioMatrixHub.app`、配置 `audiomatrix` 命令行并启动）。
+也可以去 [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest) 下载 `AudioMatrixHub-v2.1.1-macOS-arm64.zip`，解压后直接双击 **`Install AudioMatrixHub.command`**（会自动清除系统隔离标记、安装到 `/Applications/AudioMatrixHub.app`、配置 `audiomatrix` 命令行并启动）。
 
 ### Windows (10 / 11 x64)
 
@@ -24,7 +24,7 @@ PowerShell 运行一行命令：
 irm https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/scripts/install.ps1 | iex
 ```
 
-或去 [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest) 下载 `AudioMatrixHub-v2.1.0-Windows-x64.zip`，解压后双击 **`Install-AudioMatrixHub.bat`**（自动释放权限、安装 `audiomatrix-desktop.exe` 与 `audiomatrix-pc.exe`、创建桌面与开始菜单快捷方式、加入 `PATH` 并打开界面）。
+或去 [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest) 下载 `AudioMatrixHub-v2.1.1-Windows-x64.zip`，解压后双击 **`Install-AudioMatrixHub.bat`**（自动释放权限、安装 `audiomatrix-desktop.exe` 与 `audiomatrix-pc.exe`、创建桌面与开始菜单快捷方式、加入 `PATH` 并打开界面）。
 
 ### Linux (PipeWire / PulseAudio x64)
 
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/
 
 ## 核心功能
 
-- **校准声压基准与防炸耳保护 (SPL Reference)**：自动锁定 DAC 硬件音量到 100%，接管为 32-bit float dB 精度总推子；内置 IEC 61672 A 计权与 AES17 实时声压表、WHO 每日听力剂量统计、换耳机等响度自动衰减、ISO 226:2023 动态等响度以及 4ms 前瞻 Brickwall 硬限幅天花板。
+- **校准声压基准与防炸耳保护 (SPL Reference)**：自动锁定 DAC 硬件音量到 100%，接管为 32-bit float dB 精度总推子；内置 IEC 61672 A 计权与 AES17 实时声压表、WHO 每日听力剂量统计、切高敏耳机只降不升安全衰减、ISO 226:2003 动态等响度以及 4ms 前瞻 Brickwall 硬限幅天花板。
 - **DAW 混音直通双总线与一键 Bypass**：支持标记 DAW 走直通总线，跳过 AGC/EQ/等响度，同时全程保留 dB 推子、dBA 声压监测与防炸耳限幅；支持一键 `Mix Bypass` 进入纯粹监听模式。
 - **输入/输出解耦 + 蓝牙麦克风防劫持**：独立切换耳机/DAC 与麦克风，连蓝牙耳机时不会把系统输入切去低音质通话模式。
 - **开箱即用内置 DSP**：内置独立的音箱声场模拟（`Nearfield` / `Studio` / `Stage`）和普适音色 EQ（`Warm` / `Clear` / `Bass+` / `V-Shape`），可协同开启并在 `Tune` 中微调。

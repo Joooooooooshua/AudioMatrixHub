@@ -1,6 +1,6 @@
 [package]
 name = "audiomatrix_desktop"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 license = "MIT"
 description = "Cross-platform native Rust GUI Control Center (eframe/egui) and CLI for Windows (WASAPI), Linux (PipeWire), and macOS"

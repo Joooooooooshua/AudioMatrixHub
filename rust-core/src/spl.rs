@@ -128,14 +128,18 @@ pub fn compute_spl_max(
     s_v + 20.0 * v_actual.log10() + cal_offset
 }
 
-/// Returns master volume dB adjustment needed when switching headphones so perceived SPL stays safe/constant.
-/// Quantizes downward cleanly to 0.5 dB steps when switching into higher-sensitivity gear.
+/// Returns master volume dB adjustment needed when switching headphones/DACs so perceived SPL stays safe.
+/// Attenuate-only: reduces level cleanly in 0.5 dB steps when switching into higher-sensitivity gear,
+/// and never auto-boosts when switching into lower-sensitivity gear.
 #[inline]
 pub fn equal_spl_master_gain(
     old_master_db: f64,
     old_spl_max: f64,
     new_spl_max: f64,
 ) -> f64 {
+    if new_spl_max <= old_spl_max {
+        return old_master_db.clamp(-60.0, 0.0);
+    }
     let raw = old_master_db - (new_spl_max - old_spl_max);
     let step_down = (raw * 2.0).floor() * 0.5;
     step_down.clamp(-60.0, 0.0)
@@ -158,7 +162,7 @@ pub extern "C" fn am_spl_compute_max(
     compute_spl_max(v_max, z_out, z_hp, sens_val, is_db_per_mw, cal_offset)
 }
 
-// MARK: - ISO 226:2023 Equal-Loudness Solver
+// MARK: - ISO 226:2003 Equal-Loudness Solver
 
 // 29 standard 1/3-octave frequencies from ISO 226 (20 Hz .. 12500 Hz)
 const ISO_FREQS: [f64; 29] = [
@@ -520,7 +524,7 @@ impl SplMeter {
 
 // MARK: - 4 ms Lookahead Brickwall Safety Limiter (Zero-Allocation)
 
-const LIMITER_MAX_DELAY: usize = 512;
+const LIMITER_MAX_DELAY: usize = 1024;
 
 pub struct LookaheadBrickwallLimiter {
     delay_l: Vec<f32>,
@@ -543,7 +547,7 @@ pub struct LookaheadBrickwallLimiter {
 impl LookaheadBrickwallLimiter {
     pub fn new(sample_rate: f64) -> Self {
         let sr = sample_rate.max(8_000.0);
-        let la = ((0.004 * sr).round() as usize).clamp(16, LIMITER_MAX_DELAY - 1);
+        let la = ((0.004 * sr).round() as usize).clamp(16, LIMITER_MAX_DELAY - 2);
         Self {
             delay_l: vec![0.0; LIMITER_MAX_DELAY],
             delay_r: vec![0.0; LIMITER_MAX_DELAY],
@@ -562,7 +566,7 @@ impl LookaheadBrickwallLimiter {
 
     pub fn set_sample_rate(&mut self, sample_rate: f64) {
         let sr = sample_rate.max(8_000.0);
-        self.lookahead_frames = ((0.004 * sr).round() as usize).clamp(16, LIMITER_MAX_DELAY - 1);
+        self.lookahead_frames = ((0.004 * sr).round() as usize).clamp(16, LIMITER_MAX_DELAY - 2);
         self.release_coeff = (-1.0 / (0.060 * (sr as f32))).exp();
     }
 
@@ -594,11 +598,15 @@ impl LookaheadBrickwallLimiter {
             let in_l = if samples[idx].is_finite() { samples[idx] } else { 0.0 };
             let in_r = if samples[idx + 1].is_finite() { samples[idx + 1] } else { 0.0 };
 
-            // Push current peak into O(1) monotonic sliding window deque
+            // Evict entries older than lookahead window BEFORE pushing so dq_len stays strictly < LIMITER_MAX_DELAY
             let cur_pos = self.sample_counter;
             self.sample_counter += 1;
-            let in_peak = in_l.abs().max(in_r.abs());
+            while self.dq_len > 0 && cur_pos.saturating_sub(self.deque_idx[self.dq_head]) > la as u64 {
+                self.dq_head = (self.dq_head + 1) % LIMITER_MAX_DELAY;
+                self.dq_len -= 1;
+            }
 
+            let in_peak = in_l.abs().max(in_r.abs());
             while self.dq_len > 0 {
                 let tail_slot = (self.dq_head + self.dq_len - 1) % LIMITER_MAX_DELAY;
                 if self.deque_val[tail_slot] <= in_peak {
@@ -611,12 +619,6 @@ impl LookaheadBrickwallLimiter {
             self.deque_idx[insert_slot] = cur_pos;
             self.deque_val[insert_slot] = in_peak;
             self.dq_len += 1;
-
-            // Pop entries older than lookahead window
-            while self.dq_len > 0 && cur_pos.saturating_sub(self.deque_idx[self.dq_head]) > la as u64 {
-                self.dq_head = (self.dq_head + 1) % LIMITER_MAX_DELAY;
-                self.dq_len -= 1;
-            }
 
             let window_peak = self.deque_val[self.dq_head];
             let req_gain = if window_peak > thresh {
@@ -737,6 +739,31 @@ mod tests {
         // Equal-SPL compensation switching HD 550 -> Aria 2 at -15.0 dB drops ~15.2 dB safely
         let compensated = equal_spl_master_gain(-15.0, hd550, aria2);
         assert!((compensated - (-30.5)).abs() < 0.01, "compensated gain: {}", compensated);
+
+        // Reverse switch Aria 2 -> HD 550 must NEVER auto-boost upward
+        let reverse = equal_spl_master_gain(-30.5, aria2, hd550);
+        assert_eq!(reverse, -30.5, "reverse switch must not increase master gain");
+    }
+
+    #[test]
+    fn test_lookahead_limiter_high_sample_rate_monotonic_decreasing() {
+        for sr in [192_000.0f64, 384_000.0f64] {
+            let mut lim = LookaheadBrickwallLimiter::new(sr);
+            let thresh = 0.20f32;
+            let n = 4096;
+            let mut buf = vec![0.0f32; n * 2];
+            for f in 0..n {
+                // Strictly monotonically decreasing amplitudes never pop the deque tail
+                let peak = 0.95 - (f as f32) * (0.75 / n as f32);
+                buf[f * 2] = peak;
+                buf[f * 2 + 1] = -peak;
+            }
+            lim.process_stereo_interleaved(&mut buf, n, thresh);
+            assert!(lim.dq_len <= lim.lookahead_frames + 1);
+            for s in buf {
+                assert!(s.abs() <= thresh + 1e-6, "Sample leaked at {} Hz: {}", sr, s);
+            }
+        }
     }
 
     #[test]

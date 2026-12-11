@@ -61,6 +61,12 @@ public final class LockFreeAudioRingBuffer {
         }
         return readCount
     }
+
+    @discardableResult
+    public func trimIfExceeding(maxFrames: Int, targetFrames: Int) -> Int {
+        guard maxFrames > 0 else { return 0 }
+        return Int(am_ring_trim_to(rustRing, maxFrames, targetFrames))
+    }
 }
 
 // MARK: - Native CoreAudio Process Tap + Ring Buffer Audio Relay
@@ -85,6 +91,8 @@ public final class NativeAudioPipeline {
     private var gainLock = os_unfair_lock_s()
     private var _primaryGain: Float = 1.0
     private var _secondaryGain: Float = 1.0
+    private var _rtPrimaryGain: Float = 1.0
+    private var _rtSecondaryGain: Float = 1.0
 
     public var primarySoftwareGain: Float {
         get {
@@ -112,6 +120,24 @@ public final class NativeAudioPipeline {
             _secondaryGain = max(0.0, min(2.0, newValue))
             os_unfair_lock_unlock(&gainLock)
         }
+    }
+
+    @inline(__always)
+    private func readPrimaryGainRT() -> Float {
+        if os_unfair_lock_trylock(&gainLock) {
+            _rtPrimaryGain = _primaryGain
+            os_unfair_lock_unlock(&gainLock)
+        }
+        return _rtPrimaryGain
+    }
+
+    @inline(__always)
+    private func readSecondaryGainRT() -> Float {
+        if os_unfair_lock_trylock(&gainLock) {
+            _rtSecondaryGain = _secondaryGain
+            os_unfair_lock_unlock(&gainLock)
+        }
+        return _rtSecondaryGain
     }
 
     // Active global pipeline handles
@@ -285,7 +311,9 @@ public final class NativeAudioPipeline {
         }
 
         coreAudio.setSampleRate(primaryDev.id, rate: 48000.0)
-        dspEngine.setSampleRate(48000.0)
+        let queriedRate = coreAudio.getSampleRate(primaryDev.id)
+        let actualSampleRate = queriedRate >= 8000.0 ? queriedRate : (primaryDev.sampleRate >= 8000.0 ? primaryDev.sampleRate : 48000.0)
+        dspEngine.setSampleRate(actualSampleRate)
         dspEngine.resetState()
         primaryRing.reset()
         dawRing.reset()
@@ -293,7 +321,7 @@ public final class NativeAudioPipeline {
 
         var secondaryDev: AudioDeviceInfo? = nil
         if let secUID = secondaryOutputUID, secUID != primaryOutputUID, let foundSec = coreAudio.device(withUID: secUID) {
-            coreAudio.setSampleRate(foundSec.id, rate: 48000.0)
+            coreAudio.setSampleRate(foundSec.id, rate: actualSampleRate)
             secondaryDev = foundSec
         }
         hasSecondaryOutput = (secondaryDev != nil)
@@ -373,6 +401,17 @@ public final class NativeAudioPipeline {
         os_unfair_lock_lock(&primaryAppSnapshotLock)
         primaryAppRoutesSnapshot = primaryRoutes
         os_unfair_lock_unlock(&primaryAppSnapshotLock)
+    }
+
+    public func syncPrimarySampleRate() {
+        stateLock.lock()
+        let outID = primaryOutDeviceID
+        stateLock.unlock()
+        guard outID != 0 else { return }
+        let rate = CoreAudioManager.shared.getSampleRate(outID)
+        if rate >= 8000.0 {
+            dspEngine.setSampleRate(rate)
+        }
     }
 
     public func stopGlobalPipeline() {
@@ -592,10 +631,14 @@ public final class NativeAudioPipeline {
             guard frameCount > 0 else { return }
 
             let sampleCount = frameCount * 2
+            let highWater = max(frameCount * 4, 1024)
+            let targetLag = max(frameCount * 2, 512)
+            _ = self.primaryRing.trimIfExceeding(maxFrames: highWater, targetFrames: targetLag)
             _ = self.primaryRing.readOrZero(into: self.primaryScratch, frameCount: frameCount)
 
             var hasDAWAudio = self.hasActiveDAWTap
             if hasDAWAudio {
+                _ = self.dawRing.trimIfExceeding(maxFrames: highWater, targetFrames: targetLag)
                 _ = self.dawRing.readOrZero(into: self.dawMixScratch, frameCount: frameCount)
             } else {
                 for i in 0..<sampleCount { self.dawMixScratch[i] = 0.0 }
@@ -604,6 +647,7 @@ public final class NativeAudioPipeline {
             if os_unfair_lock_trylock(&self.primaryAppSnapshotLock) {
                 let routes = self.primaryAppRoutesSnapshot
                 for route in routes {
+                    _ = route.ring.trimIfExceeding(maxFrames: highWater, targetFrames: targetLag)
                     _ = route.ring.readOrZero(into: self.primaryAppScratch, frameCount: frameCount)
                     let appGain = route.volume
                     if appGain > 0.0001 {
@@ -623,7 +667,7 @@ public final class NativeAudioPipeline {
                 frameCount: frameCount
             )
 
-            let gain = self.primarySoftwareGain
+            let gain = self.readPrimaryGainRT()
             Self.writeStereoInterleaved(from: self.primaryScratch, frameCount: frameCount, gain: gain, into: outList)
 
             if self.hasSecondaryOutput {
@@ -645,8 +689,9 @@ public final class NativeAudioPipeline {
                 let frameCount = Self.frameCount(of: outList, maxFrames: Self.maxIOFrames)
                 guard frameCount > 0 else { return }
 
+                _ = self.secondaryRing.trimIfExceeding(maxFrames: max(frameCount * 4, 1024), targetFrames: max(frameCount * 2, 512))
                 _ = self.secondaryRing.readOrZero(into: self.secondaryScratch, frameCount: frameCount)
-                let gain = self.secondarySoftwareGain
+                let gain = self.readSecondaryGainRT()
                 Self.writeStereoInterleaved(from: self.secondaryScratch, frameCount: frameCount, gain: gain, into: outList)
             }
             if sCreate == noErr, let createdSec = sProc, AudioDeviceStart(sec.id, createdSec) == noErr {

@@ -22,6 +22,9 @@ public final class BuiltInDSPEngine {
     }
 
     public static func equalSPLMasterGain(oldMasterDB: Float, oldSPLMax: Double, newSPLMax: Double) -> Float {
+        if newSPLMax <= oldSPLMax {
+            return Float(max(-60.0, min(0.0, Double(oldMasterDB))))
+        }
         let raw = Double(oldMasterDB) - (newSPLMax - oldSPLMax)
         let quantized = floor(raw * 2.0) * 0.5
         return Float(max(-60.0, min(0.0, quantized)))
@@ -144,46 +147,48 @@ public final class BuiltInDSPEngine {
     ) {
         guard frameCount > 0 else { return }
 
-        os_unfair_lock_lock(&paramLock)
-        let target = targetSettings
-        let spl = targetSPLConfig
-        let splMax = targetSPLMaxDB
-        let sr = sampleRate
-        let shouldReset = pendingReset
-        pendingReset = false
-        let initialDose = pendingDosePercent
-        pendingDosePercent = nil
-        os_unfair_lock_unlock(&paramLock)
+        if os_unfair_lock_trylock(&paramLock) {
+            let target = targetSettings
+            let spl = targetSPLConfig
+            let splMax = targetSPLMaxDB
+            let sr = sampleRate
+            let shouldReset = pendingReset
+            pendingReset = false
+            let initialDose = pendingDosePercent
+            pendingDosePercent = nil
+            os_unfair_lock_unlock(&paramLock)
 
-        if shouldReset {
-            am_dsp_reset(rustEngine)
+            if shouldReset {
+                am_dsp_reset(rustEngine)
+            }
+            if let dose = initialDose {
+                am_dsp_set_dose_percent(rustEngine, dose)
+            }
+            am_dsp_configure(
+                rustEngine,
+                sr,
+                target.isEnabled,
+                target.crossfeedAmount,
+                target.roomAmbience,
+                target.bassTiltDB,
+                target.midTiltDB,
+                target.trebleTiltDB,
+                target.safeHeadroomLimiter
+            )
+            am_dsp_configure_spl(
+                rustEngine,
+                spl.enabled,
+                spl.mixingBypass,
+                splMax,
+                spl.masterGainDB,
+                spl.ceilingDB,
+                spl.loudnessEnabled,
+                spl.loudnessStrength,
+                spl.refSPLdB,
+                spl.casualAGCEnabled
+            )
         }
-        if let dose = initialDose {
-            am_dsp_set_dose_percent(rustEngine, dose)
-        }
-        am_dsp_configure(
-            rustEngine,
-            sr,
-            target.isEnabled,
-            target.crossfeedAmount,
-            target.roomAmbience,
-            target.bassTiltDB,
-            target.midTiltDB,
-            target.trebleTiltDB,
-            target.safeHeadroomLimiter
-        )
-        am_dsp_configure_spl(
-            rustEngine,
-            spl.enabled,
-            spl.mixingBypass,
-            splMax,
-            spl.masterGainDB,
-            spl.ceilingDB,
-            spl.loudnessEnabled,
-            spl.loudnessStrength,
-            spl.refSPLdB,
-            spl.casualAGCEnabled
-        )
+
         am_dsp_process_dual_bus(
             rustEngine,
             casual,
@@ -191,10 +196,12 @@ public final class BuiltInDSPEngine {
             dawDirect != nil,
             frameCount
         )
+
         var snap = AmSplTelemetry()
         am_dsp_get_telemetry(rustEngine, &snap)
-        os_unfair_lock_lock(&telemetryLock)
-        cachedTelemetry = snap
-        os_unfair_lock_unlock(&telemetryLock)
+        if os_unfair_lock_trylock(&telemetryLock) {
+            cachedTelemetry = snap
+            os_unfair_lock_unlock(&telemetryLock)
+        }
     }
 }

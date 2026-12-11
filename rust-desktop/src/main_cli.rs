@@ -12,7 +12,7 @@ use audiomatrix_rust_core::{
 
 fn print_usage() {
     println!(
-        "AudioMatrix PC CLI (v2.1.0 — Windows WASAPI / Linux PipeWire / macOS)
+        "AudioMatrix PC CLI (v2.1.1 — Windows WASAPI / Linux PipeWire / macOS)
 Usage:
   audiomatrix-pc status
   audiomatrix-pc speaker <off|nearfield|studio|stage>
@@ -141,7 +141,7 @@ fn run_self_tests() {
 
     // 7. SPL Calibration Physics, Equal-SPL Offset, Dual-Bus DAW Bypass & Brickwall Limiter
     let ver = unsafe { std::ffi::CStr::from_ptr(am_core_version()).to_str().unwrap() };
-    check(ver == "2.1.0", "Core version must be 2.1.0");
+    check(ver == "2.1.1", "Core version must be 2.1.1");
     check(
         (vmax_from_power(0.25, 36.0) - 3.0).abs() < 1e-6,
         "Power-to-Vmax conversion failed",
@@ -155,6 +155,12 @@ fn run_self_tests() {
     check(
         (spl_ctrl.master_gain_db as f64 - expected_gain).abs() <= 0.51,
         "Equal-SPL switch trim mismatch",
+    );
+    let gain_after_aria = spl_ctrl.master_gain_db;
+    spl_ctrl.select_headphone("hd550");
+    check(
+        (spl_ctrl.master_gain_db - gain_after_aria).abs() < 0.01,
+        "Equal-SPL reverse switch must stay attenuate-only",
     );
 
     unsafe {

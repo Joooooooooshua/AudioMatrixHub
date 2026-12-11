@@ -785,7 +785,7 @@ public struct AudioMatrixConfig: Codable, Equatable {
     }
 
     public init(
-        version: String = "2.1.0",
+        version: String = "2.1.1",
         preferredInputDevice: String = "Shure MV7i",
         fallbackInputDevice: String = "MacBook Pro Microphone",
         inputGuardEnabled: Bool = true,
@@ -822,7 +822,7 @@ public struct AudioMatrixConfig: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.1.0"
+        self.version = try c.decodeIfPresent(String.self, forKey: .version) ?? "2.1.1"
         self.preferredInputDevice = try c.decodeIfPresent(String.self, forKey: .preferredInputDevice) ?? "MacBook Pro Microphone"
         self.fallbackInputDevice = try c.decodeIfPresent(String.self, forKey: .fallbackInputDevice) ?? "MacBook Pro Microphone"
         self.inputGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .inputGuardEnabled) ?? true

@@ -671,8 +671,10 @@ impl SystemAudioController {
             let old_spl = self.current_spl_max_db();
             self.selected_headphone_id = id.to_string();
             let new_spl = self.current_spl_max_db();
-            self.master_gain_db =
-                equal_spl_master_gain(self.master_gain_db as f64, old_spl, new_spl) as f32;
+            if self.spl_mode_enabled && new_spl > old_spl + 0.25 {
+                self.master_gain_db =
+                    equal_spl_master_gain(self.master_gain_db as f64, old_spl, new_spl) as f32;
+            }
             self.sync_spl_to_dsp();
         }
     }
@@ -1838,7 +1840,7 @@ fn windows_query_app_streams() -> Vec<AppAudioStream> {
     apps
 }
 
-const CORE_VERSION_CSTR: &[u8] = b"2.1.0\0";
+const CORE_VERSION_CSTR: &[u8] = b"2.1.1\0";
 
 #[no_mangle]
 pub extern "C" fn am_core_version() -> *const c_char {
@@ -1865,7 +1867,7 @@ mod tests {
 
         unsafe {
             let ver = CStr::from_ptr(am_core_version()).to_str().unwrap();
-            assert_eq!(ver, "2.1.0");
+            assert_eq!(ver, "2.1.1");
 
             let name = CStr::from_ptr(am_platform_backend_name()).to_str().unwrap();
             assert_eq!(name, kind.name());

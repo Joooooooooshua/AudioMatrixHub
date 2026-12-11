@@ -96,7 +96,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audiomatrix_desktop"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "audiomatrix_rust_core",
  "eframe",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "audiomatrix_rust_core"
-version = "2.1.0"
+version = "2.1.1"
 
 [[package]]
 name = "autocfg"

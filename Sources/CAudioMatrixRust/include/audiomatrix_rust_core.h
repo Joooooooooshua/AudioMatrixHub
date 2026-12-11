@@ -83,6 +83,7 @@ void am_ring_reset(AmRingBuffer *ptr);
 size_t am_ring_available_frames(const AmRingBuffer *ptr);
 size_t am_ring_write(const AmRingBuffer *ptr, const float *src, size_t frame_count);
 size_t am_ring_read(const AmRingBuffer *ptr, float *dst, size_t frame_count);
+size_t am_ring_trim_to(const AmRingBuffer *ptr, size_t max_frames, size_t target_frames);
 
 void am_wav_write_header(
     uint32_t sample_rate,

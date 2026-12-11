@@ -197,6 +197,8 @@ public final class AudioMatrixViewModel: ObservableObject {
         appMixerStates = pipeline.getAppMixerStates()
         if requiresNativePipeline && pipeline.needsDAWTapRefresh(dawBundleIDs: dawBundleIDs) {
             restartBuiltInPipelineIfNeeded()
+        } else if requiresNativePipeline {
+            pipeline.syncPrimarySampleRate()
         }
         loopbackAppStates = pipeline.getLoopbackAppStates()
         loopbackActive = pipeline.isLoopbackActive
@@ -233,6 +235,8 @@ public final class AudioMatrixViewModel: ObservableObject {
         }
         if requiresNativePipeline && pipeline.needsDAWTapRefresh(dawBundleIDs: dawBundleIDs) {
             restartBuiltInPipelineIfNeeded()
+        } else if requiresNativePipeline {
+            pipeline.syncPrimarySampleRate()
         }
         syncVolumesFromDevices()
     }
@@ -508,7 +512,7 @@ public final class AudioMatrixViewModel: ObservableObject {
         let oldMax = currentSPLMaxDB()
         splConfig.selectedHeadphoneId = id
         let newMax = currentSPLMaxDB()
-        if splConfig.enabled {
+        if splConfig.enabled && newMax > oldMax + 0.25 {
             let oldGain = splConfig.masterGainDB
             let nextGain = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: oldGain, oldSPLMax: oldMax, newSPLMax: newMax)
             splConfig.masterGainDB = nextGain

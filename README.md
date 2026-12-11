@@ -14,7 +14,7 @@ Run one command in Terminal:
 curl -fsSL https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/scripts/install.sh | bash
 ```
 
-Or download `AudioMatrixHub-v2.1.0-macOS-arm64.zip` from [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest), unzip it, and double-click **`Install AudioMatrixHub.command`** (strips Gatekeeper quarantine, installs `/Applications/AudioMatrixHub.app`, links the `audiomatrix` CLI, and launches the app).
+Or download `AudioMatrixHub-v2.1.1-macOS-arm64.zip` from [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest), unzip it, and double-click **`Install AudioMatrixHub.command`** (strips Gatekeeper quarantine, installs `/Applications/AudioMatrixHub.app`, links the `audiomatrix` CLI, and launches the app).
 
 ### Windows (10 / 11 x64)
 
@@ -24,7 +24,7 @@ Run one command in PowerShell:
 irm https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/scripts/install.ps1 | iex
 ```
 
-Or download `AudioMatrixHub-v2.1.0-Windows-x64.zip` from [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest), unzip it, and double-click **`Install-AudioMatrixHub.bat`** (installs `audiomatrix-desktop.exe` and `audiomatrix-pc.exe`, creates Desktop/Start Menu shortcuts, updates `PATH`, and launches).
+Or download `AudioMatrixHub-v2.1.1-Windows-x64.zip` from [Releases](https://github.com/Joooooooooshua/AudioMatrixHub/releases/latest), unzip it, and double-click **`Install-AudioMatrixHub.bat`** (installs `audiomatrix-desktop.exe` and `audiomatrix-pc.exe`, creates Desktop/Start Menu shortcuts, updates `PATH`, and launches).
 
 ### Linux (PipeWire / PulseAudio x64)
 
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/
 
 ## What It Does
 
-- **Calibrated SPL Reference & Hearing Guard**: Pins DAC hardware volume to 100%, replaces OS volume with a 32-bit float dB master fader, monitors live IEC 61672 dBA / AES17 SPL and WHO daily noise dose, compensates switching between headphones via Equal-SPL gain trim, applies ISO 226:2023 dynamic loudness, and enforces a 4 ms lookahead brickwall SPL ceiling limiter.
+- **Calibrated SPL Reference & Hearing Guard**: Pins DAC hardware volume to 100%, replaces OS volume with a 32-bit float dB master fader, monitors live IEC 61672 dBA / AES17 SPL and WHO daily noise dose, attenuates safely when switching to higher-sensitivity headphones, applies ISO 226:2003 dynamic loudness, and enforces a 4 ms lookahead brickwall SPL ceiling limiter.
 - **Dual-Bus DAW Direct Routing**: Keeps DAW apps bit-accurate past EQ, AGC, and ISO 226 loudness while still feeding them through the calibrated dB fader, SPL meter, and safety ceiling. `Mix Bypass` switches casual listening to clean monitoring in one click.
 - **Decoupled I/O & BT Mic Guard**: Switch DACs, speakers, and Bluetooth headphones from one menu without letting macOS or Windows silently hijack your mic to low-bitrate telephony profiles.
 - **Built-in Spatial & Tone DSP**: Independent Speaker Simulation (`Nearfield`, `Studio`, `Stage`) and Tone EQ (`Warm`, `Clear`, `Bass+`, `V-Shape`) with a fine-tuning panel (`Tune`) and soft-knee limiter. No third-party plugins needed.

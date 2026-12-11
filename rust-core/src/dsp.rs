@@ -128,7 +128,7 @@ pub struct AmDspEngine {
     high_shelf_coeffs: BiquadCoeffs,
     high_shelf_state: BiquadState,
 
-    // ISO 226:2023 Dynamic Loudness filters
+    // ISO 226:2003 Dynamic Loudness filters
     loud_sub_coeffs: BiquadCoeffs,
     loud_sub_state: BiquadState,
     loud_bass_coeffs: BiquadCoeffs,

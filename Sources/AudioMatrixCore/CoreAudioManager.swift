@@ -742,7 +742,7 @@ public final class CoreAudioManager {
         return bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
-    private func getSampleRate(_ devID: AudioObjectID) -> Double {
+    public func getSampleRate(_ devID: AudioObjectID) -> Double {
         var rate: Double = 0
         var size = UInt32(MemoryLayout<Double>.size)
         var addr = AudioObjectPropertyAddress(

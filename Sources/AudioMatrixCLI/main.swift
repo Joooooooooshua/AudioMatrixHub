@@ -3,7 +3,7 @@ import AudioMatrixCore
 
 func printUsage() {
     print("""
-    AudioMatrix CLI (v2.1)
+    AudioMatrix CLI (v2.1.1)
     Usage:
       audiomatrix status                                  Show current I/O devices, volume, DSP, SPL & plugin slots
       audiomatrix input <DeviceName>                      Switch and lock default input device
@@ -16,7 +16,7 @@ func printUsage() {
       audiomatrix headphone <HP_ID>                       Select headphone profile ID (auto Equal-SPL trim)
       audiomatrix master-db <-60..0>                      Set calibrated 32-bit float master gain in dB
       audiomatrix mix-bypass <on|off>                     Bypass ISO 226 & Tone EQ while keeping SPL Meter & Limiter
-      audiomatrix loudness <on|off> [0-100]               Configure ISO 226:2023 dynamic loudness strength
+      audiomatrix loudness <on|off> [0-100]               Configure ISO 226:2003 dynamic loudness strength
       audiomatrix ceiling <75-105>                        Set Brickwall SPL ceiling (dB SPL)
       audiomatrix dsp <on|off> [OutputDeviceName]         Toggle external Element VST3/AU host routing
       audiomatrix listen-together <on|off> [DevA] [DevB]  Toggle drift-corrected dual audio output
@@ -42,10 +42,10 @@ func check(_ condition: Bool, _ message: String) {
 }
 
 func runSelfTests() throws {
-    print("Running AudioMatrix v2.1 self-test suite...")
+    print("Running AudioMatrix v2.1.1 self-test suite...")
 
     // Test 1: Rust Core FFI, Slugify, OSC Binary Encoding & Decoding
-    check(BuiltInDSPEngine.rustCoreVersion == "2.1.0", "Rust core version mismatch")
+    check(BuiltInDSPEngine.rustCoreVersion == "2.1.1", "Rust core version mismatch")
     check(BuiltInDSPEngine.platformBackendName == "macos-coreaudio", "Rust platform backend mismatch")
     check(PluginSlot.slugify("Waves NX") == "waves-nx", "Slugify Waves NX failed")
     check(PluginSlot.slugify("SoundID Reference") == "soundid-reference", "Slugify SoundID failed")
@@ -130,7 +130,10 @@ func runSelfTests() throws {
     check(readB[0] == 120.0 && readB[59 * 2] == 179.0, "Ring buffer tail A mismatch")
     check(readB[60 * 2] == 1000.0 && readB[209 * 2] == 1149.0 && readB[209 * 2 + 1] == 2149.0, "Ring buffer wrapped B mismatch")
     check(readB[210 * 2] == 0.0 && readB[239 * 2 + 1] == 0.0, "Ring buffer underrun zero-padding failed")
-    print("  [PASS] 3/7: Lock-free SPSC ring buffer (sequential, wrap-around & zero-pad)")
+    _ = writeB.withUnsafeBufferPointer { ring.write(from: $0.baseAddress!, frameCount: 150) }
+    check(ring.trimIfExceeding(maxFrames: 100, targetFrames: 40) == 110, "Ring buffer high-water trim drop count mismatch")
+    check(ring.availableToRead() == 40, "Ring buffer post-trim frame count mismatch")
+    print("  [PASS] 3/7: Lock-free SPSC ring buffer (sequential, wrap-around, trim & zero-pad)")
 
     // Test 4: Portable Element XML Slot Parsing, Dynamic Insertion & Arc Healing Removal
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -220,6 +223,8 @@ func runSelfTests() throws {
 
     let nextMaster = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: -18.0, oldSPLMax: splHD, newSPLMax: splAria)
     check(abs(nextMaster - (-33.5)) < 0.01, "Equal-SPL switch compensation mismatch: got \(nextMaster)")
+    let reverseMaster = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: -33.5, oldSPLMax: splAria, newSPLMax: splHD)
+    check(abs(reverseMaster - (-33.5)) < 0.01, "Equal-SPL reverse switch must stay attenuate-only: got \(reverseMaster)")
 
     let splDSP = BuiltInDSPEngine(sampleRate: 48000.0, settings: BuiltInDSPSettings(speakerMode: .off, eqProfile: .bassBoost))
     let splCfg = SPLReferenceConfig(
@@ -433,7 +438,7 @@ case "headphone":
     let oldHP = gear.headphones.first(where: { $0.id == config.splConfig.selectedHeadphoneId }) ?? gear.headphones[0]
     let oldMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: oldHP)
     let newMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: newHP)
-    if nextCfg.splConfig.enabled {
+    if nextCfg.splConfig.enabled && newMax > oldMax + 0.25 {
         nextCfg.splConfig.masterGainDB = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: nextCfg.splConfig.masterGainDB, oldSPLMax: oldMax, newSPLMax: newMax)
     }
     nextCfg.splConfig.selectedHeadphoneId = newHP.id

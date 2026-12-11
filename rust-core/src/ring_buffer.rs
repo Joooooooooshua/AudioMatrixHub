@@ -103,6 +103,24 @@ impl AmRingBuffer {
             .store(r.wrapping_add(to_read as u64), Ordering::Release);
         to_read
     }
+
+    /// Consumer-side O(1) high-water trim: advances read cursor when latency exceeds `max_frames`,
+    /// retaining only the newest `target_frames` so drift or sleep/wake bursts never build up permanent lag.
+    pub fn trim_to_max_frames(&self, max_frames: usize, target_frames: usize) -> usize {
+        let w = self.write_cursor.load(Ordering::Acquire);
+        let r = self.read_cursor.load(Ordering::Relaxed);
+        let available = w.saturating_sub(r) as usize;
+        if available <= max_frames {
+            return 0;
+        }
+        let keep = target_frames.min(max_frames);
+        let drop_frames = available.saturating_sub(keep);
+        if drop_frames > 0 {
+            self.read_cursor
+                .store(r.wrapping_add(drop_frames as u64), Ordering::Release);
+        }
+        drop_frames
+    }
 }
 
 impl Drop for AmRingBuffer {
@@ -165,6 +183,18 @@ pub unsafe extern "C" fn am_ring_read(
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn am_ring_trim_to(
+    ptr: *const AmRingBuffer,
+    max_frames: usize,
+    target_frames: usize,
+) -> usize {
+    match ptr.as_ref() {
+        Some(ring) => ring.trim_to_max_frames(max_frames, target_frames),
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +238,28 @@ mod tests {
             assert_eq!(read_b[209 * 2 + 1], 2149.0);
             assert_eq!(am_ring_available_frames(ring), 0);
 
+            am_ring_destroy(ring);
+        }
+    }
+
+    #[test]
+    fn test_high_water_trim_keeps_newest_frames() {
+        unsafe {
+            let ring = am_ring_create(512);
+            let mut src = vec![0.0f32; 200 * 2];
+            for i in 0..200 {
+                src[i * 2] = i as f32;
+                src[i * 2 + 1] = -(i as f32);
+            }
+            assert_eq!(am_ring_write(ring, src.as_ptr(), 200), 200);
+            let dropped = am_ring_trim_to(ring, 100, 50);
+            assert_eq!(dropped, 150);
+            assert_eq!(am_ring_available_frames(ring), 50);
+
+            let mut out = vec![0.0f32; 50 * 2];
+            assert_eq!(am_ring_read(ring, out.as_mut_ptr(), 50), 50);
+            assert_eq!(out[0], 150.0);
+            assert_eq!(out[49 * 2], 199.0);
             am_ring_destroy(ring);
         }
     }

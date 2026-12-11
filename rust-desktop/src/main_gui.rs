@@ -1086,7 +1086,7 @@ impl eframe::App for AudioMatrixDesktopApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Rust Core v2.1.0 ({})",
+                                    "Rust Core v2.1.1 ({})",
                                     self.ctrl.backend_kind.name()
                                 ))
                                 .size(10.0)

@@ -20,7 +20,7 @@ pub use osc::{
 };
 pub use ring_buffer::{
     am_ring_available_frames, am_ring_create, am_ring_destroy, am_ring_read, am_ring_reset,
-    am_ring_write, AmRingBuffer,
+    am_ring_trim_to, am_ring_write, AmRingBuffer,
 };
 pub use spl::{
     am_spl_compute_max, am_spl_vmax_from_power, compute_loudness_biquad_gains, compute_spl_max,

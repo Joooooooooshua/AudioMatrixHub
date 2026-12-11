@@ -18,6 +18,8 @@ func printUsage() {
       audiomatrix mix-bypass <on|off>                     Bypass ISO 226 & Tone EQ while keeping SPL Meter & Limiter
       audiomatrix loudness <on|off> [0-100]               Configure ISO 226:2003 dynamic loudness strength
       audiomatrix ceiling <75-105>                        Set Brickwall SPL ceiling (dB SPL)
+      audiomatrix search-hp <query>                       Fuzzy search the 360+ built-in headphone database
+      audiomatrix update-db                               Manually fetch latest gear-db JSON files from GitHub
       audiomatrix dsp <on|off> [OutputDeviceName]         Toggle external Element VST3/AU host routing
       audiomatrix listen-together <on|off> [DevA] [DevB]  Toggle drift-corrected dual audio output
       audiomatrix slots                                   List active Element (.els) plugin slots
@@ -42,10 +44,10 @@ func check(_ condition: Bool, _ message: String) {
 }
 
 func runSelfTests() throws {
-    print("Running AudioMatrix v2.1.1 self-test suite...")
+    print("Running AudioMatrix v2.2.0 self-test suite...")
 
     // Test 1: Rust Core FFI, Slugify, OSC Binary Encoding & Decoding
-    check(BuiltInDSPEngine.rustCoreVersion == "2.1.1", "Rust core version mismatch")
+    check(BuiltInDSPEngine.rustCoreVersion == "2.2.0", "Rust core version mismatch")
     check(BuiltInDSPEngine.platformBackendName == "macos-coreaudio", "Rust platform backend mismatch")
     check(PluginSlot.slugify("Waves NX") == "waves-nx", "Slugify Waves NX failed")
     check(PluginSlot.slugify("SoundID Reference") == "soundid-reference", "Slugify SoundID failed")
@@ -210,16 +212,30 @@ func runSelfTests() throws {
         check(false, "Failed to start built-in AudioMatrix Virtual Mic loopback")
     }
 
-    // Test 7: SPL Calibration Physics, Equal-SPL Gain Drop, ISO 226, Dual-Bus DAW Bypass & Lookahead SPL Limiter
-    let gear = GearProfileLibrary()
-    let sk02Low = gear.dacs[0]
-    let hd550 = gear.headphones[0]
-    let aria2 = gear.headphones[3]
+    // Test 7: SPL Calibration Physics, Embedded DB (30+ DACs, 200+ HPs), MBP Tiers, Equal-SPL, Dual-Bus & Brickwall Limiter
+    let gear = GearProfileLibrary.loadEmbedded()
+    check(gear.dacs.count >= 30, "Expected >= 30 embedded DACs, got \(gear.dacs.count)")
+    check(gear.headphones.count >= 200, "Expected >= 200 embedded headphones, got \(gear.headphones.count)")
+
+    let sk02Low = gear.dacs.first(where: { $0.matchesID("sk02_35_low") })!
+    let mbp = gear.dacs.first(where: { $0.id == "apple_mbp_2021_35" })!
+    let hd550 = gear.headphones.first(where: { $0.matchesID("hd550") })!
+    let aria2 = gear.headphones.first(where: { $0.matchesID("aria2") })!
+    check(abs(mbp.effectiveVMax(forImpedance: aria2.impedance) - 1.25) < 0.01, "MBP low-Z tier mismatch")
+    check(abs(mbp.effectiveVMax(forImpedance: hd550.impedance) - 3.00) < 0.01, "MBP high-Z tier mismatch")
+
     let splHD = BuiltInDSPEngine.computeSPLMax(dac: sk02Low, headphone: hd550)
     let splAria = BuiltInDSPEngine.computeSPLMax(dac: sk02Low, headphone: aria2)
     check(abs(splHD - 111.78) < 0.2, "HD550 SPLmax expected ~111.78 dB, got \(splHD)")
     check(abs(splAria - 126.97) < 0.2, "Aria2 SPLmax expected ~126.97 dB, got \(splAria)")
     check(abs(BuiltInDSPEngine.vMaxFromPower(watts: 0.25, loadOhms: 36.0) - 3.0) < 1e-6, "Power-to-Vmax conversion failed")
+
+    let trueSPLMax = 99.4
+    let pinkADBFS = -16.2
+    let calMaster: Float = -12.0
+    let measuredRef = trueSPLMax + pinkADBFS + Double(calMaster)
+    let inferredMax = BuiltInDSPEngine.inferSPLMaxFromCalibration(refSPLdBA: measuredRef, pinkAdBFS: pinkADBFS, masterGainDB: calMaster)
+    check(abs(inferredMax - trueSPLMax) < 0.05, "Calibration inversion error: \(inferredMax) vs \(trueSPLMax)")
 
     let nextMaster = BuiltInDSPEngine.equalSPLMasterGain(oldMasterDB: -18.0, oldSPLMax: splHD, newSPLMax: splAria)
     check(abs(nextMaster - (-33.5)) < 0.01, "Equal-SPL switch compensation mismatch: got \(nextMaster)")
@@ -286,11 +302,12 @@ case "status":
     let hal = coreAudio.listInstalledHALDrivers()
 
     let gear = GearProfileLibrary.load()
-    let curDAC = gear.dacs.first(where: { $0.id == config.splConfig.selectedDACId }) ?? gear.dacs[0]
-    let curHP = gear.headphones.first(where: { $0.id == config.splConfig.selectedHeadphoneId }) ?? gear.headphones[0]
+    let curDAC = gear.dacs.first(where: { $0.matchesID(config.splConfig.selectedDACId) }) ?? gear.dacs[0]
+    let curHP = gear.headphones.first(where: { $0.matchesID(config.splConfig.selectedHeadphoneId) }) ?? gear.headphones[0]
     let splMax = BuiltInDSPEngine.computeSPLMax(dac: curDAC, headphone: curHP)
 
     print("AudioMatrix Rust Core : v\(BuiltInDSPEngine.rustCoreVersion) [\(BuiltInDSPEngine.platformBackendName)]")
+    print("Gear DB Loaded : \(gear.dacs.count) DAC profiles · \(gear.headphones.count) Headphones/IEMs")
     print("Default Input  : \(curIn?.name ?? "Unknown") (\(Int((curIn?.sampleRate ?? 0)/1000))kHz) | BT Mic Guard: \(config.inputGuardEnabled ? "On (\(config.preferredInputDevice))" : "Off")")
     print("Default Output : \(curOut?.name ?? "Unknown") (\(Int((curOut?.sampleRate ?? 0)/1000))kHz) | Vol: \(Int(((curOut?.volume ?? 1.0) * 100).rounded()))% | Dual Output: \(coreAudio.isListenTogetherActive() ? "Active" : "Off")")
     print("Built-in Sound : \(config.builtInDSP.summaryTitle) (Crossfeed: \(Int(config.builtInDSP.crossfeedAmount * 100))%, Room: \(Int(config.builtInDSP.roomAmbience * 100))%, EQ: \(String(format: "%+.1f/%+.1f/%+.1f dB", config.builtInDSP.bassTiltDB, config.builtInDSP.midTiltDB, config.builtInDSP.trebleTiltDB)))")
@@ -475,6 +492,26 @@ case "ceiling":
     nextCfg.splConfig.ceilingDB = max(75.0, min(105.0, ceiling.rounded()))
     try? nextCfg.save()
     print("SPL Ceiling set to: \(Int(nextCfg.splConfig.ceilingDB.rounded())) dB SPL")
+
+case "search-hp":
+    let query = args.dropFirst().joined(separator: " ")
+    let merged = GearProfileLibrary.loadMerged()
+    let hits = merged.library.filterHeadphones(query: query, pinnedIDs: merged.overlay.pinnedHeadphoneIDs)
+    for hp in hits.prefix(20) {
+        print("  \(hp.id) : \(hp.displayName) (\(Int(hp.impedance))Ω, \(hp.sensitivityValue) \(hp.sensitivityUnit.rawValue))")
+    }
+
+case "update-db":
+    let dacsURL = URL(string: "https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/gear-db/dacs_db.json")!
+    let hpsURL = URL(string: "https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/gear-db/headphones_db.json")!
+    let cacheDir = AudioMatrixPaths.defaultGearDBCacheDirectory
+    try FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+    let dData = try Data(contentsOf: dacsURL)
+    let hData = try Data(contentsOf: hpsURL)
+    try dData.write(to: URL(fileURLWithPath: "\(cacheDir)/dacs_db.json"), options: .atomic)
+    try hData.write(to: URL(fileURLWithPath: "\(cacheDir)/headphones_db.json"), options: .atomic)
+    let merged = GearProfileLibrary.loadMerged()
+    print("Updated Gear DB cache: \(merged.library.dacs.count) DACs, \(merged.library.headphones.count) Headphones")
 
 case "dsp":
     guard args.count >= 2 else { print("Usage: audiomatrix dsp <on|off> [OutputDeviceName]"); exit(1) }

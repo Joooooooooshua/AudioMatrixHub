@@ -17,8 +17,12 @@ public final class BuiltInDSPEngine {
         am_spl_vmax_from_power(watts, loadOhms)
     }
 
-    public static func computeSPLMax(dac: DACProfile, headphone: HeadphoneProfile) -> Double {
-        headphone.splMax(on: dac)
+    public static func computeSPLMax(dac: DACProfile, headphone: HeadphoneProfile, chainOffset: Double = 0.0) -> Double {
+        headphone.splMax(on: dac, chainOffset: chainOffset)
+    }
+
+    public static func inferSPLMaxFromCalibration(refSPLdBA: Double, pinkAdBFS: Double, masterGainDB: Float) -> Double {
+        am_spl_infer_max_from_calibration(refSPLdBA, pinkAdBFS, Double(masterGainDB))
     }
 
     public static func equalSPLMasterGain(oldMasterDB: Float, oldSPLMax: Double, newSPLMax: Double) -> Float {
@@ -36,6 +40,7 @@ public final class BuiltInDSPEngine {
     private var targetSPLConfig = SPLReferenceConfig()
     private var targetSPLMaxDB: Double = 111.78
     private var pendingDosePercent: Double? = nil
+    private var pendingPinkNoise: (enabled: Bool, targetDBFS: Float)? = nil
     private var pendingReset: Bool = false
     private var cachedTelemetry = AmSplTelemetry()
 
@@ -91,6 +96,12 @@ public final class BuiltInDSPEngine {
         os_unfair_lock_unlock(&telemetryLock)
     }
 
+    public func setPinkNoise(enabled: Bool, targetDBFS: Float = -14.0) {
+        os_unfair_lock_lock(&paramLock)
+        pendingPinkNoise = (enabled, targetDBFS)
+        os_unfair_lock_unlock(&paramLock)
+    }
+
     public func readTelemetry() -> SPLTelemetrySnapshot {
         os_unfair_lock_lock(&telemetryLock)
         let raw = cachedTelemetry
@@ -103,6 +114,7 @@ public final class BuiltInDSPEngine {
 
         let splMax: Float = raw.spl_max_db > 0 ? raw.spl_max_db : Float(configuredSPLMax)
         let targetSPL: Float = raw.spl_max_db > 0 ? raw.target_spl_db : Float(configuredTargetSPL)
+        let pinkAdBFS: Float = (raw.pink_noise_a_dbfs <= -1.0 && raw.pink_noise_a_dbfs >= -40.0) ? raw.pink_noise_a_dbfs : -16.2
         return SPLTelemetrySnapshot(
             shortTermDBA: raw.short_term_dba,
             shortTermUnweighted: raw.short_term_unweighted,
@@ -111,7 +123,9 @@ public final class BuiltInDSPEngine {
             limiterGRdB: raw.limiter_gr_db,
             dosePercent: raw.dose_percent,
             splMaxDB: splMax,
-            targetSPLDB: targetSPL
+            targetSPLDB: targetSPL,
+            loudnessBassDB: raw.loudness_bass_db,
+            pinkNoiseAdBFS: pinkAdBFS
         )
     }
 
@@ -156,6 +170,8 @@ public final class BuiltInDSPEngine {
             pendingReset = false
             let initialDose = pendingDosePercent
             pendingDosePercent = nil
+            let pinkUpdate = pendingPinkNoise
+            pendingPinkNoise = nil
             os_unfair_lock_unlock(&paramLock)
 
             if shouldReset {
@@ -163,6 +179,9 @@ public final class BuiltInDSPEngine {
             }
             if let dose = initialDose {
                 am_dsp_set_dose_percent(rustEngine, dose)
+            }
+            if let pink = pinkUpdate {
+                am_dsp_set_pink_noise(rustEngine, pink.enabled, pink.targetDBFS)
             }
             am_dsp_configure(
                 rustEngine,

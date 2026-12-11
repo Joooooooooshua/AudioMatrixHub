@@ -16,12 +16,18 @@ public final class AudioMatrixViewModel: ObservableObject {
 
     @Published public var builtInDSP: BuiltInDSPSettings
     @Published public var gearLibrary: GearProfileLibrary
+    @Published public var gearOverlay: GearUserOverlay
     @Published public var splConfig: SPLReferenceConfig
     @Published public var telemetry = SPLTelemetrySnapshot()
     @Published public var hearingDose: HearingDoseRecord
     @Published public var dawBundleIDs: Set<String>
     @Published public var splUnweightedDisplay: Bool = false
     @Published public var lastEqualSPLDeltaNotice: String? = nil
+    @Published public var detectedKnobNotice: (dacName: String, instruction: String, dacId: String)? = nil
+    @Published public var isCalibrationPinkNoiseActive: Bool = false
+    @Published public var dbUpdateStatus: String? = nil
+    @Published public var accessibilityTrusted: Bool = VolumeKeyInterceptor.shared.isAccessibilityTrusted()
+    @Published public var isMutedByKey: Bool = false
     @Published public var externalElementDSPEnabled: Bool = false
     @Published public var listenTogetherActive: Bool = false
     @Published public var listenDeviceB: String = ""
@@ -59,24 +65,32 @@ public final class AudioMatrixViewModel: ObservableObject {
     private var telemetryTimer: Timer?
     private var lastDoseSaveTime: Date = .distantPast
     private var equalSPLNoticeWorkItem: DispatchWorkItem?
+    private var lastAutoMatchedOutputUID: String = ""
+    private var preMuteMasterGainDB: Float = -18.0
 
     public init() {
         let loadedConfig = AudioMatrixConfig.load()
         self.config = loadedConfig
         self.builtInDSP = loadedConfig.builtInDSP
-        let loadedGear = GearProfileLibrary.load()
+        let merged = GearProfileLibrary.loadMerged()
+        let loadedGear = merged.library
         self.gearLibrary = loadedGear
+        self.gearOverlay = merged.overlay
         var loadedSPL = loadedConfig.splConfig
-        if !loadedGear.dacs.contains(where: { $0.id == loadedSPL.selectedDACId }),
-           let firstDAC = loadedGear.dacs.first {
+        if let canonicalDAC = loadedGear.dacs.first(where: { $0.matchesID(loadedSPL.selectedDACId) }) {
+            loadedSPL.selectedDACId = canonicalDAC.id
+        } else if let firstDAC = loadedGear.dacs.first {
             loadedSPL.selectedDACId = firstDAC.id
         }
-        if !loadedGear.headphones.contains(where: { $0.id == loadedSPL.selectedHeadphoneId }),
-           let firstHP = loadedGear.headphones.first {
+        if let canonicalHP = loadedGear.headphones.first(where: { $0.matchesID(loadedSPL.selectedHeadphoneId) }) {
+            loadedSPL.selectedHeadphoneId = canonicalHP.id
+        } else if let firstHP = loadedGear.headphones.first {
             loadedSPL.selectedHeadphoneId = firstHP.id
         }
         self.splConfig = loadedSPL
         self.splUnweightedDisplay = loadedSPL.showUnweightedSPL
+        self.preMuteMasterGainDB = loadedSPL.masterGainDB > -59.5 ? loadedSPL.masterGainDB : -18.0
+        self.isMutedByKey = (loadedSPL.masterGainDB <= -59.9)
         var loadedDose = HearingDoseRecord.load()
         _ = loadedDose.rolloverIfNeeded()
         self.hearingDose = loadedDose
@@ -103,12 +117,14 @@ public final class AudioMatrixViewModel: ObservableObject {
 
         _ = coreAudio.alignAllDevicesTo48kHz()
         setupCallbacks()
+        setupVolumeKeyInterceptor()
         refreshAll()
         restoreInitialDevices()
 
         let dac = loadedGear.dacs.first(where: { $0.id == loadedSPL.selectedDACId }) ?? GearProfileLibrary.defaultDACs[0]
         let hp = loadedGear.headphones.first(where: { $0.id == loadedSPL.selectedHeadphoneId }) ?? GearProfileLibrary.defaultHeadphones[0]
-        let splMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: hp)
+        let chainOffset = merged.overlay.calibrations.first(where: { $0.dacId == dac.id && $0.headphoneId == hp.id })?.offsetDB ?? 0.0
+        let splMax = BuiltInDSPEngine.computeSPLMax(dac: dac, headphone: hp, chainOffset: chainOffset)
         pipeline.dspEngine.updateSPLConfig(loadedSPL, splMaxDB: splMax)
         pipeline.dspEngine.setHearingDosePercent(loadedDose.dosePercent)
         telemetry = pipeline.dspEngine.readTelemetry()
@@ -122,6 +138,9 @@ public final class AudioMatrixViewModel: ObservableObject {
         }
         if loadedSPL.enabled {
             startTelemetryTimer()
+            if loadedSPL.volumeKeyInterceptEnabled {
+                _ = VolumeKeyInterceptor.shared.start()
+            }
         }
     }
 
@@ -153,6 +172,11 @@ public final class AudioMatrixViewModel: ObservableObject {
                 self?.refreshDevices()
             }
         }
+        coreAudio.onPrimarySampleRateChanged = { [weak self] newRate in
+            Task { @MainActor in
+                self?.pipeline.dspEngine.setSampleRate(newRate)
+            }
+        }
         _ = oscClient.startListening(port: config.element.oscFeedbackPort) { [weak self] address, value in
             Task { @MainActor in
                 self?.handleOSCFeedback(address: address, value: value)
@@ -160,6 +184,50 @@ public final class AudioMatrixViewModel: ObservableObject {
         }
         coreAudio.startMonitoring { [weak self] in
             self?.config ?? AudioMatrixConfig()
+        }
+    }
+
+    private func setupVolumeKeyInterceptor() {
+        let interceptor = VolumeKeyInterceptor.shared
+        interceptor.shouldIntercept = { [weak self] in
+            guard let self else { return false }
+            return self.splConfig.enabled && self.splConfig.volumeKeyInterceptEnabled
+        }
+        interceptor.onVolumeKey = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .stepUp:
+                if self.isMutedByKey {
+                    self.isMutedByKey = false
+                    self.setMasterGainDB(self.preMuteMasterGainDB)
+                } else {
+                    self.stepMasterGainDB(self.splConfig.volumeKeyStepDB)
+                }
+            case .stepDown:
+                if self.isMutedByKey {
+                    self.isMutedByKey = false
+                    self.setMasterGainDB(self.preMuteMasterGainDB - self.splConfig.volumeKeyStepDB)
+                } else {
+                    self.stepMasterGainDB(-self.splConfig.volumeKeyStepDB)
+                }
+            case .toggleMute:
+                if self.isMutedByKey {
+                    self.isMutedByKey = false
+                    self.setMasterGainDB(self.preMuteMasterGainDB)
+                } else {
+                    if self.splConfig.masterGainDB > -59.5 {
+                        self.preMuteMasterGainDB = self.splConfig.masterGainDB
+                    }
+                    self.isMutedByKey = true
+                    self.setMasterGainDB(-60.0)
+                }
+            }
+            let targetDBA = Float(self.currentSPLMaxDB() - 14.0 + Double(self.splConfig.masterGainDB))
+            VolumeHUDController.shared.show(
+                masterDB: self.splConfig.masterGainDB,
+                targetDBA: targetDBA,
+                muted: self.isMutedByKey
+            )
         }
     }
 
@@ -238,6 +306,10 @@ public final class AudioMatrixViewModel: ObservableObject {
         } else if requiresNativePipeline {
             pipeline.syncPrimarySampleRate()
         }
+        if let activeOut = devices.first(where: { $0.name == selectedPhysicalOutputName }) {
+            autoMatchDACIfChanged(for: activeOut)
+        }
+        accessibilityTrusted = VolumeKeyInterceptor.shared.isAccessibilityTrusted()
         syncVolumesFromDevices()
     }
 
@@ -288,6 +360,7 @@ public final class AudioMatrixViewModel: ObservableObject {
 
     public func selectPhysicalOutput(_ device: AudioDeviceInfo) {
         selectedPhysicalOutputName = device.name
+        autoMatchDACIfChanged(for: device, force: true)
 
         if listenTogetherActive {
             coreAudio.disableListenTogether()
@@ -418,22 +491,33 @@ public final class AudioMatrixViewModel: ObservableObject {
         )
     }
 
-    // MARK: - SPL Reference, Gear Profiles, ISO 226 Loudness & Hearing Dose
+    // MARK: - SPL Reference, Gear Profiles, ISO 226 Loudness, Calibration & Volume Keys
 
     public func currentDAC() -> DACProfile {
-        gearLibrary.dacs.first(where: { $0.id == splConfig.selectedDACId })
+        gearLibrary.dacs.first(where: { $0.matchesID(splConfig.selectedDACId) })
             ?? gearLibrary.dacs.first
             ?? GearProfileLibrary.defaultDACs[0]
     }
 
     public func currentHeadphone() -> HeadphoneProfile {
-        gearLibrary.headphones.first(where: { $0.id == splConfig.selectedHeadphoneId })
+        gearLibrary.headphones.first(where: { $0.matchesID(splConfig.selectedHeadphoneId) })
             ?? gearLibrary.headphones.first
             ?? GearProfileLibrary.defaultHeadphones[0]
     }
 
+    public func activeCalibrationEntry() -> CalibrationEntry? {
+        let dacID = currentDAC().id
+        let hpID = currentHeadphone().id
+        return gearOverlay.calibrations.first(where: { $0.dacId == dacID && $0.headphoneId == hpID })
+    }
+
+    public func baseSPLMaxDB() -> Double {
+        BuiltInDSPEngine.computeSPLMax(dac: currentDAC(), headphone: currentHeadphone(), chainOffset: 0.0)
+    }
+
     public func currentSPLMaxDB() -> Double {
-        BuiltInDSPEngine.computeSPLMax(dac: currentDAC(), headphone: currentHeadphone())
+        let chainOff = activeCalibrationEntry()?.offsetDB ?? 0.0
+        return BuiltInDSPEngine.computeSPLMax(dac: currentDAC(), headphone: currentHeadphone(), chainOffset: chainOff)
     }
 
     private func syncSPLToEngine(save: Bool) {
@@ -443,6 +527,34 @@ public final class AudioMatrixViewModel: ObservableObject {
         }
         pipeline.dspEngine.updateSPLConfig(splConfig, splMaxDB: currentSPLMaxDB())
         telemetry = pipeline.dspEngine.readTelemetry()
+    }
+
+    private func autoMatchDACIfChanged(for device: AudioDeviceInfo, force: Bool = false) {
+        guard splConfig.autoDetectDACEnabled else { return }
+        guard force || device.uid != lastAutoMatchedOutputUID else { return }
+        lastAutoMatchedOutputUID = device.uid
+
+        guard let matched = coreAudio.matchDAC(forDevice: device, bindings: gearOverlay.deviceDACBindings, dacs: gearLibrary.dacs) else {
+            detectedKnobNotice = nil
+            return
+        }
+        if matched.id != currentDAC().id {
+            applyDACSelection(id: matched.id, persistBinding: false)
+        }
+        if matched.hasPhysicalKnob && !gearOverlay.dismissedKnobTips.contains(matched.id) {
+            let msg = matched.knobInstruction ?? "Set physical gain/knob to Max or run 30s Calibration."
+            detectedKnobNotice = (dacName: matched.name, instruction: msg, dacId: matched.id)
+        } else {
+            detectedKnobNotice = nil
+        }
+    }
+
+    public func dismissDetectedKnobNotice() {
+        if let notice = detectedKnobNotice, !gearOverlay.dismissedKnobTips.contains(notice.dacId) {
+            gearOverlay.dismissedKnobTips.append(notice.dacId)
+            try? gearOverlay.save()
+        }
+        detectedKnobNotice = nil
     }
 
     private func showEqualSPLNotice(_ deltaDB: Double) {
@@ -462,6 +574,9 @@ public final class AudioMatrixViewModel: ObservableObject {
             if externalElementDSPEnabled {
                 setExternalElementDSP(false)
             }
+            if let pri = devices.first(where: { $0.name == selectedPhysicalOutputName }) {
+                autoMatchDACIfChanged(for: pri, force: true)
+            }
             syncSPLToEngine(save: true)
             if pipeline.status == .idle {
                 restartBuiltInPipelineIfNeeded()
@@ -469,9 +584,15 @@ public final class AudioMatrixViewModel: ObservableObject {
                 pipeline.primarySoftwareGain = 1.0
                 coreAudio.setSPLHardwareVolumePin(deviceID: pri.id)
             }
+            if splConfig.volumeKeyInterceptEnabled {
+                _ = VolumeKeyInterceptor.shared.start()
+                accessibilityTrusted = VolumeKeyInterceptor.shared.isAccessibilityTrusted()
+            }
             startTelemetryTimer()
         } else {
+            stopCalibrationPinkNoise()
             stopTelemetryTimer()
+            VolumeKeyInterceptor.shared.stop()
             coreAudio.setSPLHardwareVolumePin(deviceID: nil)
             syncSPLToEngine(save: true)
             if !builtInDSP.isEnabled {
@@ -488,6 +609,10 @@ public final class AudioMatrixViewModel: ObservableObject {
     public func setMasterGainDB(_ db: Float) {
         let clamped = max(-60.0, min(0.0, (db * 2.0).rounded() * 0.5))
         splConfig.masterGainDB = clamped
+        if clamped > -59.5 {
+            isMutedByKey = false
+            preMuteMasterGainDB = clamped
+        }
         syncSPLToEngine(save: true)
     }
 
@@ -496,8 +621,13 @@ public final class AudioMatrixViewModel: ObservableObject {
     }
 
     public func selectDAC(id: String) {
+        applyDACSelection(id: id, persistBinding: true)
+    }
+
+    private func applyDACSelection(id: String, persistBinding: Bool) {
+        let canonID = gearLibrary.dacs.first(where: { $0.matchesID(id) })?.id ?? id
         let oldMax = currentSPLMaxDB()
-        splConfig.selectedDACId = id
+        splConfig.selectedDACId = canonID
         let newMax = currentSPLMaxDB()
         if splConfig.enabled && newMax > oldMax + 0.25 {
             let oldGain = splConfig.masterGainDB
@@ -505,12 +635,17 @@ public final class AudioMatrixViewModel: ObservableObject {
             splConfig.masterGainDB = nextGain
             showEqualSPLNotice(Double(nextGain - oldGain))
         }
+        if persistBinding, let activeOut = devices.first(where: { $0.name == selectedPhysicalOutputName }) {
+            gearOverlay.deviceDACBindings[activeOut.uid] = canonID
+            try? gearOverlay.save()
+        }
         syncSPLToEngine(save: true)
     }
 
     public func selectHeadphone(id: String) {
+        let canonID = gearLibrary.headphones.first(where: { $0.matchesID(id) })?.id ?? id
         let oldMax = currentSPLMaxDB()
-        splConfig.selectedHeadphoneId = id
+        splConfig.selectedHeadphoneId = canonID
         let newMax = currentSPLMaxDB()
         if splConfig.enabled && newMax > oldMax + 0.25 {
             let oldGain = splConfig.masterGainDB
@@ -522,19 +657,35 @@ public final class AudioMatrixViewModel: ObservableObject {
     }
 
     public func updateHeadphoneCalOffset(_ offsetDB: Double) {
-        guard let idx = gearLibrary.headphones.firstIndex(where: { $0.id == splConfig.selectedHeadphoneId }) else { return }
-        gearLibrary.headphones[idx].calOffset = max(-6.0, min(6.0, (offsetDB * 2.0).rounded() * 0.5))
-        try? gearLibrary.save()
+        let quantized = max(-6.0, min(6.0, (offsetDB * 2.0).rounded() * 0.5))
+        guard let idx = gearLibrary.headphones.firstIndex(where: { $0.id == currentHeadphone().id }) else { return }
+        gearLibrary.headphones[idx].calOffset = quantized
+        gearOverlay.headphoneCalOffsets[gearLibrary.headphones[idx].id] = quantized
+        try? gearOverlay.save()
         syncSPLToEngine(save: false)
+    }
+
+    public func togglePinnedHeadphone(_ id: String) {
+        if let idx = gearOverlay.pinnedHeadphoneIDs.firstIndex(of: id) {
+            gearOverlay.pinnedHeadphoneIDs.remove(at: idx)
+        } else {
+            gearOverlay.pinnedHeadphoneIDs.append(id)
+        }
+        try? gearOverlay.save()
+    }
+
+    public func filteredHeadphones(query: String) -> [HeadphoneProfile] {
+        gearLibrary.filterHeadphones(query: query, pinnedIDs: gearOverlay.pinnedHeadphoneIDs)
     }
 
     public func addCustomDAC(name: String, vMax: Double, zOut: Double) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, vMax > 0.01 else { return }
-        let id = "dac_\(Int(Date().timeIntervalSince1970))"
-        let profile = DACProfile(id: id, name: cleanName, vMax: vMax, zOut: max(0.0, zOut))
+        let id = "dac_custom_\(Int(Date().timeIntervalSince1970))"
+        let profile = DACProfile(id: id, brand: "Custom", name: cleanName, vMax: vMax, zOut: max(0.0, zOut))
         gearLibrary.dacs.append(profile)
-        try? gearLibrary.save()
+        gearOverlay.customDACs.append(profile)
+        try? gearOverlay.save()
         selectDAC(id: id)
     }
 
@@ -552,9 +703,10 @@ public final class AudioMatrixViewModel: ObservableObject {
     ) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, impedance > 0.5 else { return }
-        let id = "hp_\(Int(Date().timeIntervalSince1970))"
+        let id = "hp_custom_\(Int(Date().timeIntervalSince1970))"
         let profile = HeadphoneProfile(
             id: id,
+            brand: "Custom",
             name: cleanName,
             impedance: impedance,
             sensitivityUnit: unit,
@@ -562,14 +714,116 @@ public final class AudioMatrixViewModel: ObservableObject {
             calOffset: calOffset
         )
         gearLibrary.headphones.append(profile)
-        try? gearLibrary.save()
+        gearOverlay.customHeadphones.append(profile)
+        if !gearOverlay.pinnedHeadphoneIDs.contains(id) {
+            gearOverlay.pinnedHeadphoneIDs.insert(id, at: 0)
+        }
+        try? gearOverlay.save()
         selectHeadphone(id: id)
+    }
+
+    public func startCalibrationPinkNoise() {
+        if !splConfig.enabled {
+            setSPLModeEnabled(true)
+        }
+        isCalibrationPinkNoiseActive = true
+        pipeline.dspEngine.setPinkNoise(enabled: true, targetDBFS: -14.0)
+    }
+
+    public func stopCalibrationPinkNoise() {
+        isCalibrationPinkNoiseActive = false
+        pipeline.dspEngine.setPinkNoise(enabled: false, targetDBFS: -14.0)
+    }
+
+    public func saveCalibration(refSPLdBA: Double, mode: CalibrationMode) {
+        let pinkA = Double(telemetry.pinkNoiseAdBFS)
+        let inferred = BuiltInDSPEngine.inferSPLMaxFromCalibration(
+            refSPLdBA: refSPLdBA,
+            pinkAdBFS: pinkA,
+            masterGainDB: splConfig.masterGainDB
+        )
+        let offset = max(-45.0, min(24.0, inferred - baseSPLMaxDB()))
+        let dacID = currentDAC().id
+        let hpID = currentHeadphone().id
+        gearOverlay.calibrations.removeAll { $0.dacId == dacID && $0.headphoneId == hpID }
+        gearOverlay.calibrations.append(
+            CalibrationEntry(dacId: dacID, headphoneId: hpID, offsetDB: offset, mode: mode)
+        )
+        try? gearOverlay.save()
+        stopCalibrationPinkNoise()
+        detectedKnobNotice = nil
+        syncSPLToEngine(save: true)
+    }
+
+    public func clearActiveCalibration() {
+        let dacID = currentDAC().id
+        let hpID = currentHeadphone().id
+        gearOverlay.calibrations.removeAll { $0.dacId == dacID && $0.headphoneId == hpID }
+        try? gearOverlay.save()
+        syncSPLToEngine(save: true)
+    }
+
+    public func setVolumeKeyInterceptEnabled(_ enabled: Bool) {
+        splConfig.volumeKeyInterceptEnabled = enabled
+        config.splConfig = splConfig
+        try? config.save()
+        if enabled && splConfig.enabled {
+            if !VolumeKeyInterceptor.shared.isAccessibilityTrusted() {
+                VolumeKeyInterceptor.shared.requestAccessibilityPermission()
+            }
+            _ = VolumeKeyInterceptor.shared.start()
+        } else {
+            VolumeKeyInterceptor.shared.stop()
+        }
+        accessibilityTrusted = VolumeKeyInterceptor.shared.isAccessibilityTrusted()
+    }
+
+    public func setVolumeKeyStepDB(_ stepDB: Float) {
+        splConfig.volumeKeyStepDB = stepDB >= 0.8 ? 1.0 : 0.5
+        config.splConfig = splConfig
+        try? config.save()
+    }
+
+    public func openAccessibilitySettings() {
+        VolumeKeyInterceptor.shared.openAccessibilitySettings()
+    }
+
+    public func checkAndUpdateGearDBFromGitHub() {
+        dbUpdateStatus = "Updating..."
+        Task {
+            do {
+                let dacsURL = URL(string: "https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/gear-db/dacs_db.json")!
+                let hpsURL = URL(string: "https://raw.githubusercontent.com/Joooooooooshua/AudioMatrixHub/main/gear-db/headphones_db.json")!
+                let (dData, dResp) = try await URLSession.shared.data(from: dacsURL)
+                let (hData, hResp) = try await URLSession.shared.data(from: hpsURL)
+                guard (dResp as? HTTPURLResponse)?.statusCode == 200,
+                      (hResp as? HTTPURLResponse)?.statusCode == 200 else {
+                    await MainActor.run { self.dbUpdateStatus = "Fetch failed" }
+                    return
+                }
+                let cacheDir = AudioMatrixPaths.defaultGearDBCacheDirectory
+                try FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+                try dData.write(to: URL(fileURLWithPath: "\(cacheDir)/dacs_db.json"), options: .atomic)
+                try hData.write(to: URL(fileURLWithPath: "\(cacheDir)/headphones_db.json"), options: .atomic)
+                let merged = GearProfileLibrary.loadMerged()
+                await MainActor.run {
+                    self.gearLibrary = merged.library
+                    self.gearOverlay = merged.overlay
+                    self.dbUpdateStatus = "\(merged.library.dacs.count) DACs · \(merged.library.headphones.count) HPs"
+                    self.syncSPLToEngine(save: false)
+                }
+            } catch {
+                await MainActor.run {
+                    self.dbUpdateStatus = "Offline / error"
+                }
+            }
+        }
     }
 
     public func openGearProfilesJSON() {
         let path = AudioMatrixPaths.defaultGearProfilesPath
         if !FileManager.default.fileExists(atPath: path) {
-            try? gearLibrary.save(to: path)
+            try? gearOverlay.save(to: path)
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
@@ -1089,7 +1343,9 @@ public final class AudioMatrixViewModel: ObservableObject {
     }
 
     public func cleanupOnQuit() {
+        stopCalibrationPinkNoise()
         stopTelemetryTimer()
+        VolumeKeyInterceptor.shared.stop()
         coreAudio.setSPLHardwareVolumePin(deviceID: nil)
         hearingDose.save()
         _ = pipeline.stopRecording()

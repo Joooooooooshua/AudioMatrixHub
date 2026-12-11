@@ -1,0 +1,458 @@
+{
+  "schemaVersion": 1,
+  "dacs": [
+    {
+      "id": "apple_mbp_2021_35",
+      "brand": "Apple",
+      "name": "MacBook Pro Built-in 3.5mm (2021+)",
+      "aliases": ["mbp_35"],
+      "match": {
+        "isBuiltIn": true,
+        "macBookProHighZ": true,
+        "nameRegex": "(?i)(macbook pro speakers|external headphones|built-in)"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 1.25,
+      "zOut": 0.5,
+      "impedanceVoltageTiers": [
+        { "minOhms": 0.0, "maxOhms": 149.9, "vMax": 1.25 },
+        { "minOhms": 150.0, "maxOhms": 10000.0, "vMax": 3.00 }
+      ]
+    },
+    {
+      "id": "apple_mac_builtin_std",
+      "brand": "Apple",
+      "name": "Mac Built-in Output (Standard 1.0V)",
+      "aliases": ["mac_builtin"],
+      "match": {
+        "isBuiltIn": true,
+        "macBookProHighZ": false,
+        "nameRegex": "(?i)(macbook air|mac mini|mac studio|imac|built-in|external headphones)"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 1.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "apple_usbc_dongle_us",
+      "brand": "Apple",
+      "name": "Apple USB-C to 3.5mm Adapter (US 1.0V)",
+      "match": {
+        "usbIds": ["0x05ac:0x110a"],
+        "nameRegex": "(?i)usb-c to 3\\.5mm"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 1.00,
+      "zOut": 0.9
+    },
+    {
+      "id": "apple_usbc_dongle_eu",
+      "brand": "Apple",
+      "name": "Apple USB-C to 3.5mm Adapter (EU 0.5V)",
+      "match": {
+        "nameRegex": "(?i)usb-c.*eu"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 0.50,
+      "zOut": 0.9
+    },
+    {
+      "id": "fosi_sk02_35_low",
+      "brand": "Fosi Audio",
+      "name": "Fosi SK02 (3.5mm Low Gain Max)",
+      "aliases": ["sk02_35_low"],
+      "match": {
+        "usbIds": ["0x152a:0x889b", "0x262a:0x181a"],
+        "nameRegex": "(?i)fosi.*sk02"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Switch Gain to Low (L) and turn knob to Max (or run 30s Calibration)",
+      "vMax": 1.80,
+      "zOut": 0.5
+    },
+    {
+      "id": "fosi_sk02_35_high",
+      "brand": "Fosi Audio",
+      "name": "Fosi SK02 (3.5mm High Gain Max)",
+      "aliases": ["sk02_35_high"],
+      "match": {
+        "nameRegex": "(?i)fosi.*sk02.*3\\.5.*high"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Switch Gain to High (H) and turn knob to Max (or run 30s Calibration)",
+      "vMax": 3.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "fosi_sk02_44_low",
+      "brand": "Fosi Audio",
+      "name": "Fosi SK02 (4.4mm Low Gain Max)",
+      "aliases": ["sk02_44_low"],
+      "match": {
+        "nameRegex": "(?i)fosi.*sk02.*4\\.4.*low"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Balanced 4.4mm Low Gain: turn knob to Max (or run 30s Calibration)",
+      "vMax": 3.35,
+      "zOut": 1.0
+    },
+    {
+      "id": "fosi_sk02_44_high",
+      "brand": "Fosi Audio",
+      "name": "Fosi SK02 (4.4mm High Gain Max)",
+      "match": {
+        "nameRegex": "(?i)fosi.*sk02.*4\\.4.*high"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Balanced 4.4mm High Gain: turn knob to Max (or run 30s Calibration)",
+      "vMax": 4.20,
+      "zOut": 1.0
+    },
+    {
+      "id": "moondrop_dawn_pro_35",
+      "brand": "Moondrop",
+      "name": "Moondrop Dawn Pro (3.5mm High Gain)",
+      "match": {
+        "usbIds": ["0x2fc6:0xf003"],
+        "nameRegex": "(?i)(moondrop.*dawn|dawn pro)"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 2.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "moondrop_dawn_pro_44",
+      "brand": "Moondrop",
+      "name": "Moondrop Dawn Pro (4.4mm High Gain)",
+      "match": {
+        "nameRegex": "(?i)dawn pro.*4\\.4"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 4.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "qudelix_5k_35",
+      "brand": "Qudelix",
+      "name": "Qudelix-5K (3.5mm High)",
+      "match": {
+        "usbIds": ["0x0a12:0x4010", "0x2b73:0x0003"],
+        "nameRegex": "(?i)qudelix"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 2.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "qudelix_5k_25",
+      "brand": "Qudelix",
+      "name": "Qudelix-5K (2.5mm Balanced High)",
+      "match": {
+        "nameRegex": "(?i)qudelix.*2\\.5"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 4.00,
+      "zOut": 1.0
+    },
+    {
+      "id": "topping_dx3_pro_plus_low",
+      "brand": "Topping",
+      "name": "Topping DX3 Pro+ (Low Gain +6dB Max)",
+      "match": {
+        "usbIds": ["0x152a:0x8750"],
+        "nameRegex": "(?i)dx3\\s*pro"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set DX3 Pro+ to Low Gain and 0.0 dB (or run 30s Calibration)",
+      "vMax": 2.60,
+      "zOut": 0.1
+    },
+    {
+      "id": "topping_dx3_pro_plus_high",
+      "brand": "Topping",
+      "name": "Topping DX3 Pro+ (High Gain +19dB Max)",
+      "match": {
+        "nameRegex": "(?i)dx3\\s*pro.*high"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set DX3 Pro+ to High Gain and 0.0 dB (or run 30s Calibration)",
+      "vMax": 7.60,
+      "zOut": 0.1
+    },
+    {
+      "id": "fiio_k7_35_low",
+      "brand": "FiiO",
+      "name": "FiiO K7 (6.35mm Low Gain Max)",
+      "match": {
+        "usbIds": ["0x2972:0x0052"],
+        "nameRegex": "(?i)fiio.*k7"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Switch FiiO K7 Gain to Low and knob to Max (or run 30s Calibration)",
+      "vMax": 3.50,
+      "zOut": 1.0
+    },
+    {
+      "id": "fiio_k7_44_high",
+      "brand": "FiiO",
+      "name": "FiiO K7 (4.4mm High Gain Max)",
+      "match": {
+        "nameRegex": "(?i)fiio.*k7.*4\\.4"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Switch FiiO K7 4.4mm High Gain and knob to Max",
+      "vMax": 7.00,
+      "zOut": 1.0
+    },
+    {
+      "id": "fiio_k11_35_med",
+      "brand": "FiiO",
+      "name": "FiiO K11 (6.35mm Medium Gain Max)",
+      "match": {
+        "usbIds": ["0x2972:0x0060"],
+        "nameRegex": "(?i)fiio.*k11"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set FiiO K11 Medium Gain and Vol 99 (or run 30s Calibration)",
+      "vMax": 3.20,
+      "zOut": 1.2
+    },
+    {
+      "id": "fiio_k11_44_high",
+      "brand": "FiiO",
+      "name": "FiiO K11 (4.4mm High Gain Max)",
+      "match": {
+        "nameRegex": "(?i)fiio.*k11.*4\\.4"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set FiiO K11 High Gain and Vol 99 (or run 30s Calibration)",
+      "vMax": 6.70,
+      "zOut": 2.4
+    },
+    {
+      "id": "schiit_fulla_e",
+      "brand": "Schiit Audio",
+      "name": "Schiit Fulla E (Max)",
+      "match": {
+        "usbIds": ["0x30be:0x0101"],
+        "nameRegex": "(?i)fulla"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn Schiit Fulla knob to Max (or calibrate at comfortable position)",
+      "vMax": 2.40,
+      "zOut": 0.5
+    },
+    {
+      "id": "schiit_hel_2e",
+      "brand": "Schiit Audio",
+      "name": "Schiit Hel 2E (Low Gain Max)",
+      "match": {
+        "nameRegex": "(?i)schiit.*hel"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set Hel Gain to Low and knob to Max (or run 30s Calibration)",
+      "vMax": 2.50,
+      "zOut": 0.25
+    },
+    {
+      "id": "ifi_zen_dac_v2_63",
+      "brand": "iFi Audio",
+      "name": "iFi Zen DAC V2 / V3 (6.3mm PowerMatch Off)",
+      "match": {
+        "usbIds": ["0x20b1:0x3008"],
+        "nameRegex": "(?i)ifi.*zen\\s*dac"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn PowerMatch Off and Zen DAC knob to Max (or run 30s Calibration)",
+      "vMax": 2.10,
+      "zOut": 1.0
+    },
+    {
+      "id": "ifi_zen_dac_v2_44",
+      "brand": "iFi Audio",
+      "name": "iFi Zen DAC V2 / V3 (4.4mm Balanced Max)",
+      "match": {
+        "nameRegex": "(?i)ifi.*zen.*4\\.4"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn 4.4mm Balanced Zen DAC knob to Max (or run 30s Calibration)",
+      "vMax": 3.30,
+      "zOut": 2.0
+    },
+    {
+      "id": "focusrite_scarlett_2i2_3g",
+      "brand": "Focusrite",
+      "name": "Focusrite Scarlett Solo / 2i2 (3rd Gen)",
+      "match": {
+        "usbIds": ["0x1235:0x8210", "0x1235:0x8211"],
+        "nameRegex": "(?i)scarlett.*(solo|2i2).*3rd|scarlett (solo|2i2) usb"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set Direct Monitor/Headphone knob to Max or calibrate current position",
+      "vMax": 1.90,
+      "zOut": 1.0
+    },
+    {
+      "id": "focusrite_scarlett_2i2_4g",
+      "brand": "Focusrite",
+      "name": "Focusrite Scarlett Solo / 2i2 (4th Gen)",
+      "match": {
+        "usbIds": ["0x1235:0x8218", "0x1235:0x8219"],
+        "nameRegex": "(?i)scarlett.*(solo|2i2).*4th"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set Scarlett 4th Gen headphone knob to Max or calibrate current position",
+      "vMax": 2.50,
+      "zOut": 11.0
+    },
+    {
+      "id": "audient_id4_mk2",
+      "brand": "Audient",
+      "name": "Audient iD4 MKII (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x2708:0x0007"],
+        "nameRegex": "(?i)audient\\s*id4"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn iD4 monitor knob to Max (0 dBFS reference) or calibrate position",
+      "vMax": 3.46,
+      "zOut": 22.0
+    },
+    {
+      "id": "audient_id14_mk2",
+      "brand": "Audient",
+      "name": "Audient iD14 MKII (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x2708:0x0008"],
+        "nameRegex": "(?i)audient\\s*id14"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn iD14 monitor knob to Max or run 30s Calibration",
+      "vMax": 3.46,
+      "zOut": 22.0
+    },
+    {
+      "id": "motu_m2",
+      "brand": "MOTU",
+      "name": "MOTU M2 / M4 (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x07fd:0x0008"],
+        "nameRegex": "(?i)motu\\s*m[24]"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn MOTU headphone knob to Max or run 30s Calibration",
+      "vMax": 3.30,
+      "zOut": 0.1
+    },
+    {
+      "id": "ssl_2",
+      "brand": "Solid State Logic",
+      "name": "SSL 2 / SSL 2+ (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x31e9:0x0001", "0x31e9:0x0002"],
+        "nameRegex": "(?i)ssl\\s*2"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn SSL 2 Monitor/Phones knob to Max or calibrate current position",
+      "vMax": 2.80,
+      "zOut": 10.0
+    },
+    {
+      "id": "ua_volt_1",
+      "brand": "Universal Audio",
+      "name": "UA Volt 1 / 2 (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x2b5a:0x0010", "0x2b5a:0x0011"],
+        "nameRegex": "(?i)\\bvolt\\s*[12]\\b"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn Volt Headphone knob to Max or calibrate current position",
+      "vMax": 2.00,
+      "zOut": 10.0
+    },
+    {
+      "id": "rme_babyface_pro_fs_63",
+      "brand": "RME",
+      "name": "RME Babyface Pro FS (6.3mm +13 dBu Max)",
+      "match": {
+        "usbIds": ["0x2a39:0x3fb0"],
+        "nameRegex": "(?i)babyface\\s*pro"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 3.50,
+      "zOut": 10.0
+    },
+    {
+      "id": "rme_babyface_pro_fs_35",
+      "brand": "RME",
+      "name": "RME Babyface Pro FS (3.5mm +7 dBu IEM Out)",
+      "match": {
+        "nameRegex": "(?i)babyface.*3\\.5"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 1.75,
+      "zOut": 0.1
+    },
+    {
+      "id": "rme_adi2_dac_lo_power",
+      "brand": "RME",
+      "name": "RME ADI-2 DAC FS (Lo Power / 0 dBFS)",
+      "match": {
+        "usbIds": ["0x2a39:0x3fd2"],
+        "nameRegex": "(?i)adi-?2\\s*dac"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set ADI-2 Phones Lo Power at 0.0 dBr (or calibrate exact dBr)",
+      "vMax": 3.46,
+      "zOut": 0.1
+    },
+    {
+      "id": "shure_mv7i_hp",
+      "brand": "Shure",
+      "name": "Shure MV7i (Headphone Monitor Out)",
+      "match": {
+        "usbIds": ["0x14ed:0x1013"],
+        "nameRegex": "(?i)shure\\s*mv7i"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 1.40,
+      "zOut": 1.0
+    },
+    {
+      "id": "steinberg_ur22c",
+      "brand": "Steinberg",
+      "name": "Steinberg UR22C (Headphone Out Max)",
+      "match": {
+        "usbIds": ["0x0499:0x173e"],
+        "nameRegex": "(?i)ur22c"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Turn UR22C Phones knob to Max or run 30s Calibration",
+      "vMax": 1.50,
+      "zOut": 15.0
+    },
+    {
+      "id": "truthear_shio_35",
+      "brand": "Truthear",
+      "name": "Truthear Shio (3.5mm High Gain)",
+      "match": {
+        "nameRegex": "(?i)shio"
+      },
+      "hasPhysicalKnob": false,
+      "vMax": 2.00,
+      "zOut": 0.5
+    },
+    {
+      "id": "jds_atom_dac_amp_low",
+      "brand": "JDS Labs",
+      "name": "JDS Labs Atom+ Stack (Low Gain 1x Max)",
+      "match": {
+        "nameRegex": "(?i)jds.*atom"
+      },
+      "hasPhysicalKnob": true,
+      "knobInstruction": "Set Atom Amp Low Gain and knob to Max (or run 30s Calibration)",
+      "vMax": 2.00,
+      "zOut": 0.7
+    }
+  ]
+}

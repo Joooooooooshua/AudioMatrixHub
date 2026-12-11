@@ -8,7 +8,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 case "$OS" in
   Darwin)
-    ASSET="AudioMatrixHub-v2.1.1-macOS-arm64.zip"
+    ASSET="AudioMatrixHub-v2.2.0-macOS-arm64.zip"
     URL="https://github.com/$REPO/releases/latest/download/$ASSET"
     echo "Downloading $ASSET..."
     curl -fsSL "$URL" -o "$TMP_DIR/$ASSET"
@@ -16,7 +16,7 @@ case "$OS" in
     bash "$TMP_DIR/unpacked/Install AudioMatrixHub.command"
     ;;
   Linux)
-    ASSET="AudioMatrixHub-v2.1.1-Linux-x64.tar.gz"
+    ASSET="AudioMatrixHub-v2.2.0-Linux-x64.tar.gz"
     URL="https://github.com/$REPO/releases/latest/download/$ASSET"
     echo "Downloading $ASSET..."
     curl -fsSL "$URL" -o "$TMP_DIR/$ASSET"

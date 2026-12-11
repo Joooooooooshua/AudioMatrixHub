@@ -1,8 +1,8 @@
 use std::f32::consts::PI;
 
 use crate::spl::{
-    compute_loudness_biquad_gains, AmSplTelemetry, LookaheadBrickwallLimiter, SlowCasualAgc,
-    SplMeter,
+    compute_loudness_biquad_gains, AmSplTelemetry, LookaheadBrickwallLimiter, PinkNoiseGenerator,
+    SlowCasualAgc, SplMeter,
 };
 
 const ITD_BUFFER_SIZE: usize = 256;
@@ -139,6 +139,7 @@ pub struct AmDspEngine {
     limiter_env: f32,
     lookahead_limiter: LookaheadBrickwallLimiter,
     casual_agc: SlowCasualAgc,
+    pink_gen: PinkNoiseGenerator,
     spl_meter: SplMeter,
     last_telemetry: AmSplTelemetry,
     dry_scratch: Vec<f32>,
@@ -211,10 +212,12 @@ impl AmDspEngine {
             limiter_env: 0.0,
             lookahead_limiter: LookaheadBrickwallLimiter::new(clamped_sr),
             casual_agc: SlowCasualAgc::new(clamped_sr),
+            pink_gen: PinkNoiseGenerator::new(clamped_sr),
             spl_meter: SplMeter::new(clamped_sr),
             last_telemetry: AmSplTelemetry::default(),
             dry_scratch: vec![0.0; MAX_SCRATCH_SAMPLES],
         };
+        engine.last_telemetry.pink_noise_a_dbfs = -16.2;
         engine.recompute_all_biquads_if_needed(true, clamped_sr);
         engine
     }
@@ -244,6 +247,10 @@ impl AmDspEngine {
         self.spl_meter.reset();
     }
 
+    pub fn set_pink_noise(&mut self, enabled: bool, target_dbfs_aes17: f32) {
+        self.pink_gen.set_enabled(enabled, target_dbfs_aes17);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
@@ -259,6 +266,7 @@ impl AmDspEngine {
         self.sample_rate = sample_rate.max(8_000.0);
         self.lookahead_limiter.set_sample_rate(self.sample_rate);
         self.spl_meter.set_sample_rate(self.sample_rate);
+        self.pink_gen.set_sample_rate(self.sample_rate);
         self.target_enabled = enabled;
         self.target_crossfeed = crossfeed.clamp(0.0, 1.0);
         self.target_room = room.clamp(0.0, 1.0);
@@ -369,53 +377,58 @@ impl AmDspEngine {
             }
         }
 
-        // Stage 1: Casual-only processing (bypassed strictly when Mixing Bypass is engaged)
-        if !self.mixing_bypass {
-            if self.casual_agc_enabled && self.spl_mode_enabled {
-                self.casual_agc.process_stereo_interleaved(casual, frame_count);
-            }
+        if self.pink_gen.is_active() {
+            // Reference Pink Noise mode: bypass Casual/DAW content & EQ; feed calibrated pink signal -> Master dB -> Limiter -> SPL Meter
+            self.pink_gen.process_stereo_interleaved(casual, frame_count);
+        } else {
+            // Stage 1: Casual-only processing (bypassed strictly when Mixing Bypass is engaged)
+            if !self.mixing_bypass {
+                if self.casual_agc_enabled && self.spl_mode_enabled {
+                    self.casual_agc.process_stereo_interleaved(casual, frame_count);
+                }
 
-            if self.spl_mode_enabled {
-                let (tgt_ls, tgt_lb, tgt_lt) = self.target_loudness_gains();
-                if tgt_ls.abs() > 0.01
-                    || tgt_lb.abs() > 0.01
-                    || tgt_lt.abs() > 0.01
-                    || self.cur_loud_sub_db.abs() > 0.01
-                    || self.cur_loud_bass_db.abs() > 0.01
-                    || self.cur_loud_treble_db.abs() > 0.01
-                {
-                    for f in 0..frame_count {
-                        if (f & 63) == 0 {
-                            self.cur_loud_sub_db += (tgt_ls - self.cur_loud_sub_db) * 0.25;
-                            self.cur_loud_bass_db += (tgt_lb - self.cur_loud_bass_db) * 0.25;
-                            self.cur_loud_treble_db += (tgt_lt - self.cur_loud_treble_db) * 0.25;
-                            self.recompute_loudness_biquads(false, rate);
+                if self.spl_mode_enabled {
+                    let (tgt_ls, tgt_lb, tgt_lt) = self.target_loudness_gains();
+                    if tgt_ls.abs() > 0.01
+                        || tgt_lb.abs() > 0.01
+                        || tgt_lt.abs() > 0.01
+                        || self.cur_loud_sub_db.abs() > 0.01
+                        || self.cur_loud_bass_db.abs() > 0.01
+                        || self.cur_loud_treble_db.abs() > 0.01
+                    {
+                        for f in 0..frame_count {
+                            if (f & 63) == 0 {
+                                self.cur_loud_sub_db += (tgt_ls - self.cur_loud_sub_db) * 0.25;
+                                self.cur_loud_bass_db += (tgt_lb - self.cur_loud_bass_db) * 0.25;
+                                self.cur_loud_treble_db += (tgt_lt - self.cur_loud_treble_db) * 0.25;
+                                self.recompute_loudness_biquads(false, rate);
+                            }
+                            let idx = f * 2;
+                            let mut l = casual[idx];
+                            let mut r = casual[idx + 1];
+                            self.loud_sub_state
+                                .process_stereo(&mut l, &mut r, &self.loud_sub_coeffs);
+                            self.loud_bass_state
+                                .process_stereo(&mut l, &mut r, &self.loud_bass_coeffs);
+                            self.loud_treble_state
+                                .process_stereo(&mut l, &mut r, &self.loud_treble_coeffs);
+                            casual[idx] = l;
+                            casual[idx + 1] = r;
                         }
-                        let idx = f * 2;
-                        let mut l = casual[idx];
-                        let mut r = casual[idx + 1];
-                        self.loud_sub_state
-                            .process_stereo(&mut l, &mut r, &self.loud_sub_coeffs);
-                        self.loud_bass_state
-                            .process_stereo(&mut l, &mut r, &self.loud_bass_coeffs);
-                        self.loud_treble_state
-                            .process_stereo(&mut l, &mut r, &self.loud_treble_coeffs);
-                        casual[idx] = l;
-                        casual[idx + 1] = r;
                     }
                 }
+
+                self.run_spatial_and_tone_stage(casual, frame_count, rate, sr);
             }
 
-            self.run_spatial_and_tone_stage(casual, frame_count, rate, sr);
-        }
-
-        // Stage 2: Sum DAW Direct Bus (untouched by AGC, ISO 226, Speaker Sim, or Tone EQ)
-        if let Some(daw) = daw_direct {
-            if daw.len() >= total_samples {
-                for i in 0..total_samples {
-                    let d = daw[i];
-                    if d.is_finite() {
-                        casual[i] += d;
+            // Stage 2: Sum DAW Direct Bus (untouched by AGC, ISO 226, Speaker Sim, or Tone EQ)
+            if let Some(daw) = daw_direct {
+                if daw.len() >= total_samples {
+                    for i in 0..total_samples {
+                        let d = daw[i];
+                        if d.is_finite() {
+                            casual[i] += d;
+                        }
                     }
                 }
             }
@@ -502,6 +515,13 @@ impl AmDspEngine {
             gr_db,
             target_spl,
         );
+        self.last_telemetry.loudness_bass_db =
+            if self.spl_mode_enabled && self.loudness_enabled && !self.mixing_bypass {
+                self.cur_loud_sub_db.max(self.cur_loud_bass_db).max(0.0)
+            } else {
+                0.0
+            };
+        self.last_telemetry.pink_noise_a_dbfs = self.pink_gen.last_a_dbfs as f32;
     }
 
     fn run_spatial_and_tone_stage(
@@ -850,6 +870,17 @@ pub unsafe extern "C" fn am_dsp_get_telemetry(
 pub unsafe extern "C" fn am_dsp_set_dose_percent(ptr: *mut AmDspEngine, dose_percent: f64) {
     if let Some(engine) = ptr.as_mut() {
         engine.set_dose_percent(dose_percent);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn am_dsp_set_pink_noise(
+    ptr: *mut AmDspEngine,
+    enabled: bool,
+    target_dbfs_aes17: f32,
+) {
+    if let Some(engine) = ptr.as_mut() {
+        engine.set_pink_noise(enabled, target_dbfs_aes17);
     }
 }
 

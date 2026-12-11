@@ -5,14 +5,15 @@ use std::process;
 use audiomatrix_rust_core::{
     am_core_version, am_dsp_configure, am_dsp_configure_spl, am_dsp_create, am_dsp_destroy,
     am_dsp_get_telemetry, am_dsp_process_dual_bus, am_dsp_process_stereo_interleaved,
-    am_wav_write_header, decode_float_message, encode_float_message, equal_spl_master_gain,
-    slugify_str, vmax_from_power, AmRingBuffer, AmSplTelemetry, DspPresetSpeaker, DspPresetTone,
-    SystemAudioController,
+    am_dsp_set_pink_noise, am_wav_write_header, decode_float_message, encode_float_message,
+    equal_spl_master_gain, fuzzy_search_headphones, infer_spl_max_from_calibration, slugify_str,
+    vmax_from_power, AmRingBuffer, AmSplTelemetry, DspPresetSpeaker,
+    DspPresetTone, SystemAudioController,
 };
 
 fn print_usage() {
     println!(
-        "AudioMatrix PC CLI (v2.1.1 — Windows WASAPI / Linux PipeWire / macOS)
+        "AudioMatrix PC CLI (v2.2.0 — Windows WASAPI / Linux PipeWire / macOS)
 Usage:
   audiomatrix-pc status
   audiomatrix-pc speaker <off|nearfield|studio|stage>
@@ -20,6 +21,7 @@ Usage:
   audiomatrix-pc spl <on|off>
   audiomatrix-pc dac <dac_id>
   audiomatrix-pc headphone <hp_id>
+  audiomatrix-pc search-hp <query>
   audiomatrix-pc master-db <-60..0>
   audiomatrix-pc mix-bypass <on|off>
   audiomatrix-pc loudness <on|off> [0-100]
@@ -139,17 +141,27 @@ fn run_self_tests() {
     let _ = std::fs::remove_file(&rec_path);
     println!("  [PASS] 6/7: 48kHz IEEE Float32 internal WAV recorder & file export");
 
-    // 7. SPL Calibration Physics, Equal-SPL Offset, Dual-Bus DAW Bypass & Brickwall Limiter
+    // 7. SPL Calibration Physics, Embedded DB, MBP Voltage Tiers, Equal-SPL, Pink Noise & Brickwall Limiter
     let ver = unsafe { std::ffi::CStr::from_ptr(am_core_version()).to_str().unwrap() };
-    check(ver == "2.1.1", "Core version must be 2.1.1");
+    check(ver == "2.2.0", "Core version must be 2.2.0");
     check(
         (vmax_from_power(0.25, 36.0) - 3.0).abs() < 1e-6,
         "Power-to-Vmax conversion failed",
     );
     let mut spl_ctrl = SystemAudioController::new();
+    check(spl_ctrl.dacs.len() >= 30, "Expected >= 30 embedded DACs");
+    check(spl_ctrl.headphones.len() >= 200, "Expected >= 200 embedded Headphones");
+    spl_ctrl.select_dac("apple_mbp_2021_35");
+    check(
+        (spl_ctrl.current_dac().unwrap().effective_v_max(33.0) - 1.25).abs() < 0.01
+            && (spl_ctrl.current_dac().unwrap().effective_v_max(150.0) - 3.00).abs() < 0.01,
+        "MacBook Pro 2021+ impedance voltage tiers failed",
+    );
+    spl_ctrl.select_dac("fosi_sk02_35_low");
+
     let spl_hd = spl_ctrl.current_spl_max_db();
     spl_ctrl.set_spl_mode(true);
-    spl_ctrl.select_headphone("aria2");
+    spl_ctrl.select_headphone("moondrop_aria2");
     let spl_aria = spl_ctrl.current_spl_max_db();
     let expected_gain = equal_spl_master_gain(-18.0, spl_hd, spl_aria);
     check(
@@ -157,7 +169,7 @@ fn run_self_tests() {
         "Equal-SPL switch trim mismatch",
     );
     let gain_after_aria = spl_ctrl.master_gain_db;
-    spl_ctrl.select_headphone("hd550");
+    spl_ctrl.select_headphone("sennheiser_hd550");
     check(
         (spl_ctrl.master_gain_db - gain_after_aria).abs() < 0.01,
         "Equal-SPL reverse switch must stay attenuate-only",
@@ -167,6 +179,23 @@ fn run_self_tests() {
         let dsp = am_dsp_create(48_000.0);
         am_dsp_configure(dsp, 48_000.0, true, 0.0, 0.0, 6.0, 0.0, 6.0, true);
         am_dsp_configure_spl(dsp, true, true, 112.0, 0.0, 88.0, false, 0.65, 80.0, false);
+
+        // Pink noise calibration round-trip check
+        am_dsp_set_pink_noise(dsp, true, -14.0);
+        let mut pn_buf = vec![0.0f32; 48_000 * 2];
+        for _ in 0..3 {
+            am_dsp_process_dual_bus(dsp, pn_buf.as_mut_ptr(), std::ptr::null(), false, 48_000);
+        }
+        let mut pn_tel = AmSplTelemetry::default();
+        am_dsp_get_telemetry(dsp, &mut pn_tel);
+        let inferred = infer_spl_max_from_calibration(
+            112.0 + (pn_tel.pink_noise_a_dbfs as f64),
+            pn_tel.pink_noise_a_dbfs as f64,
+            0.0,
+        );
+        check((inferred - 112.0).abs() < 0.1, "Pink noise calibration round-trip failed");
+        am_dsp_set_pink_noise(dsp, false, -14.0);
+
         let n = 2048;
         let mut casual = vec![0.0f32; n * 2];
         let mut daw = vec![0.0f32; n * 2];
@@ -296,8 +325,14 @@ fn main() {
                 println!("Selected Headphone: {} (Master {:+.1} dB)", id, ctrl.master_gain_db);
             } else {
                 for h in &ctrl.headphones {
-                    println!("  {} : {} ({}Ω)", h.id, h.name, h.impedance);
+                    println!("  {} : {} {} ({}Ω)", h.id, h.brand, h.name, h.impedance);
                 }
+            }
+        }
+        "search-hp" => {
+            let query = args[1..].join(" ");
+            for h in fuzzy_search_headphones(&ctrl.headphones, &query).into_iter().take(20) {
+                println!("  {} : {} {} ({}Ω)", h.id, h.brand, h.name, h.impedance);
             }
         }
         "master-db" => {

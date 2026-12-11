@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import IOKit
 
 public struct CoreAudioProcessInfo: Identifiable, Equatable {
     public var id: AudioObjectID { objectID }
@@ -26,9 +27,12 @@ public final class CoreAudioManager {
     public var onDevicesChanged: (() -> Void)?
     public var onInputHijackPrevented: ((String, String) -> Void)?
     public var onSPLVolumePinRestored: (() -> Void)?
+    public var onPrimarySampleRateChanged: ((Double) -> Void)?
 
     private var splPinnedDeviceID: AudioObjectID = 0
     private var splPinListenerBlock: AudioObjectPropertyListenerBlock?
+    private var rateWatchDeviceID: AudioObjectID = 0
+    private var rateWatchListenerBlock: AudioObjectPropertyListenerBlock?
 
     public init() {}
 
@@ -53,6 +57,7 @@ public final class CoreAudioManager {
             return []
         }
 
+        let usbMap = enumerateUSBProductIDs()
         var infos: [AudioDeviceInfo] = []
         for devID in deviceIDs {
             guard let name = getDeviceStringProperty(devID, selector: kAudioObjectPropertyName),
@@ -73,6 +78,8 @@ public final class CoreAudioManager {
             let rate = getSampleRate(devID)
             let transport = (uid == Self.builtInVirtualMicUID) ? "Virtual" : getTransportTypeString(devID)
             let volInfo = getDeviceVolumeInfo(devID)
+            let modelUID = getDeviceStringProperty(devID, selector: kAudioDevicePropertyModelUID)
+            let usbIDs = resolveUSBIDs(name: name, uid: uid, modelUID: modelUID, usbMap: usbMap)
 
             infos.append(
                 AudioDeviceInfo(
@@ -84,7 +91,11 @@ public final class CoreAudioManager {
                     sampleRate: rate,
                     transportType: transport,
                     volume: volInfo.volume,
-                    hasHardwareVolume: volInfo.hasHardwareVolume
+                    hasHardwareVolume: volInfo.hasHardwareVolume,
+                    usbVendorID: usbIDs?.vid,
+                    usbProductID: usbIDs?.pid,
+                    modelUID: modelUID,
+                    isBuiltIn: transport == "Built-in"
                 )
             )
         }
@@ -415,8 +426,9 @@ public final class CoreAudioManager {
         )
 
         let handler: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
+            guard self != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
                 self.pendingNotificationWorkItem?.cancel()
                 let item = DispatchWorkItem { [weak self] in
                     guard let self = self else { return }
@@ -475,6 +487,155 @@ public final class CoreAudioManager {
                 AudioObjectAddPropertyListenerBlock(targetID, &addr, listenerQueue, block)
             }
         }
+    }
+
+    public func setPrimarySampleRateListener(deviceID: AudioObjectID?) {
+        if rateWatchDeviceID != 0, let block = rateWatchListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(rateWatchDeviceID, &addr, listenerQueue, block)
+        }
+        rateWatchDeviceID = 0
+        rateWatchListenerBlock = nil
+
+        guard let targetID = deviceID, targetID != 0 else { return }
+        rateWatchDeviceID = targetID
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            let rate = self.getSampleRate(targetID)
+            if rate >= 8000.0 {
+                DispatchQueue.main.async {
+                    self.onPrimarySampleRateChanged?(rate)
+                }
+            }
+        }
+        rateWatchListenerBlock = block
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(targetID, &addr) {
+            AudioObjectAddPropertyListenerBlock(targetID, &addr, listenerQueue, block)
+        }
+    }
+
+    public static func isMacBookProHighImpedanceHost() -> Bool {
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        guard size > 0 else { return false }
+        var buf = [CChar](repeating: 0, count: size)
+        sysctlbyname("hw.model", &buf, &size, nil, 0)
+        let model = String(cString: buf)
+        if model.hasPrefix("MacBookPro18,") || model.hasPrefix("Mac15,") || model.hasPrefix("Mac16,") || model.hasPrefix("Mac17,") {
+            return true
+        }
+        let highZMac14Models = ["Mac14,5", "Mac14,6", "Mac14,9", "Mac14,10"]
+        return highZMac14Models.contains(model)
+    }
+
+    public func matchDAC(
+        forDevice dev: AudioDeviceInfo,
+        bindings: [String: String],
+        dacs: [DACProfile]
+    ) -> DACProfile? {
+        if let boundID = bindings[dev.uid],
+           let found = dacs.first(where: { $0.matchesID(boundID) }) {
+            return found
+        }
+        if let vidPid = dev.usbVidPidString?.lowercased() {
+            for dac in dacs {
+                guard let rule = dac.match else { continue }
+                if rule.usbIds.contains(where: { $0.lowercased() == vidPid }) {
+                    return dac
+                }
+                if let v = rule.usbVid?.lowercased(), let p = rule.usbPid?.lowercased(),
+                   "\(v):\(p)" == vidPid {
+                    return dac
+                }
+            }
+        }
+        let highZHost = Self.isMacBookProHighImpedanceHost()
+        if dev.isBuiltIn {
+            for dac in dacs {
+                if let rule = dac.match, rule.isBuiltIn == true,
+                   (rule.macBookProHighZ ?? false) == highZHost {
+                    return dac
+                }
+            }
+        }
+        for dac in dacs {
+            guard let rule = dac.match else { continue }
+            if rule.isBuiltIn == true && !dev.isBuiltIn { continue }
+            if let regexStr = rule.nameRegex,
+               let regex = try? NSRegularExpression(pattern: regexStr, options: [.caseInsensitive]) {
+                let range = NSRange(dev.name.startIndex..<dev.name.endIndex, in: dev.name)
+                if regex.firstMatch(in: dev.name, range: range) != nil {
+                    return dac
+                }
+            }
+        }
+        return nil
+    }
+
+    private func enumerateUSBProductIDs() -> [String: (vid: UInt16, pid: UInt16)] {
+        var map: [String: (vid: UInt16, pid: UInt16)] = [:]
+        for className in ["IOUSBHostDevice", "IOUSBDevice"] {
+            var iter: io_iterator_t = 0
+            guard let matching = IOServiceMatching(className),
+                  IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iter) }
+            while case let service = IOIteratorNext(iter), service != 0 {
+                defer { IOObjectRelease(service) }
+                var propsRef: Unmanaged<CFMutableDictionary>?
+                guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                      let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
+                    continue
+                }
+                guard let vidNum = (dict["idVendor"] as? NSNumber)?.uint16Value,
+                      let pidNum = (dict["idProduct"] as? NSNumber)?.uint16Value else {
+                    continue
+                }
+                if let prodName = (dict["USB Product Name"] as? String) ?? (dict["kUSBProductString"] as? String) {
+                    let clean = prodName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !clean.isEmpty {
+                        map[clean] = (vidNum, pidNum)
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private func resolveUSBIDs(
+        name: String,
+        uid: String,
+        modelUID: String?,
+        usbMap: [String: (vid: UInt16, pid: UInt16)]
+    ) -> (vid: UInt16, pid: UInt16)? {
+        let lowName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = usbMap[lowName] {
+            return exact
+        }
+        if let match = usbMap.first(where: { lowName.contains($0.key) || $0.key.contains(lowName) }) {
+            return match.value
+        }
+        // Fallback: parse AppleUSBAudioEngine UID or modelUID embedded hex VID:PID if present
+        let candidates = [uid, modelUID ?? ""].joined(separator: " ")
+        if let regex = try? NSRegularExpression(pattern: "(?i)\\b([0-9a-f]{4}):([0-9a-f]{4})\\b"),
+           let m = regex.firstMatch(in: candidates, range: NSRange(candidates.startIndex..<candidates.endIndex, in: candidates)),
+           let r1 = Range(m.range(at: 1), in: candidates),
+           let r2 = Range(m.range(at: 2), in: candidates),
+           let v = UInt16(candidates[r1], radix: 16),
+           let p = UInt16(candidates[r2], radix: 16) {
+            return (v, p)
+        }
+        return nil
     }
 
     // MARK: - Listen Together (Drift-Corrected Multi-Output Aggregate Device)

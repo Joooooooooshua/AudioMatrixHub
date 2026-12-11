@@ -28,13 +28,17 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Accelerate"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("IOKit")
             ]
         ),
         .executableTarget(
             name: "AudioMatrixHub",
             dependencies: ["AudioMatrixCore"],
-            path: "Sources/AudioMatrixHub"
+            path: "Sources/AudioMatrixHub",
+            linkerSettings: [
+                .linkedFramework("ApplicationServices")
+            ]
         ),
         .executableTarget(
             name: "AudioMatrixCLI",

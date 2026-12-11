@@ -21,10 +21,14 @@ typedef struct AmSplTelemetry {
     double dose_percent;
     float spl_max_db;
     float target_spl_db;
+    float loudness_bass_db;
+    float pink_noise_a_dbfs;
 } AmSplTelemetry;
 
 const char *am_core_version(void);
 const char *am_platform_backend_name(void);
+const char *am_gear_embedded_dacs_json(void);
+const char *am_gear_embedded_headphones_json(void);
 
 double am_spl_vmax_from_power(double p_watts, double r_load);
 double am_spl_compute_max(
@@ -34,6 +38,11 @@ double am_spl_compute_max(
     double sens_val,
     bool is_db_per_mw,
     double cal_offset
+);
+double am_spl_infer_max_from_calibration(
+    double ref_spl_dba,
+    double pink_a_dbfs_aes17,
+    double master_gain_db
 );
 
 AmDspEngine *am_dsp_create(double sample_rate);
@@ -76,6 +85,7 @@ void am_dsp_process_dual_bus(
 );
 void am_dsp_get_telemetry(const AmDspEngine *ptr, AmSplTelemetry *out_telemetry);
 void am_dsp_set_dose_percent(AmDspEngine *ptr, double dose_percent);
+void am_dsp_set_pink_noise(AmDspEngine *ptr, bool enabled, float target_dbfs_aes17);
 
 AmRingBuffer *am_ring_create(size_t capacity_frames);
 void am_ring_destroy(AmRingBuffer *ptr);

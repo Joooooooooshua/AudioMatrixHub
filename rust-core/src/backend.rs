@@ -11,8 +11,9 @@ use crate::dsp::AmDspEngine;
 use crate::osc::{encode_float_message, slugify_str};
 use crate::ring_buffer::AmRingBuffer;
 use crate::spl::{
-    compute_spl_max, default_dac_presets, default_headphone_presets, equal_spl_master_gain,
-    AmSplTelemetry, DacProfile, HeadphoneProfile, SensitivityUnit,
+    equal_spl_master_gain, infer_spl_max_from_calibration, load_embedded_dacs,
+    load_embedded_headphones, match_dac_for_device, AmSplTelemetry, CalibrationEntry,
+    CalibrationMode, DacProfile, HeadphoneProfile,
 };
 use crate::wav::am_wav_write_header;
 
@@ -335,6 +336,10 @@ pub struct SystemAudioController {
     pub spl_ceiling_db: f64,
     pub casual_agc_enabled: bool,
     pub daw_app_ids: Vec<String>,
+    pub calibrations: Vec<CalibrationEntry>,
+    pub pinned_headphone_ids: Vec<String>,
+    pub device_dac_bindings: HashMap<String, String>,
+    pub pink_noise_enabled: bool,
 
     #[cfg(target_os = "linux")]
     linux_module_ids: Vec<String>,
@@ -349,10 +354,20 @@ impl Default for SystemAudioController {
 impl SystemAudioController {
     pub fn new() -> Self {
         let kind = NativePlatformBackend.backend_kind();
-        let dacs = default_dac_presets();
-        let headphones = default_headphone_presets();
-        let selected_dac_id = dacs[0].id.clone();
-        let selected_headphone_id = headphones[0].id.clone();
+        let dacs = load_embedded_dacs();
+        let headphones = load_embedded_headphones();
+        let selected_dac_id = dacs
+            .iter()
+            .find(|d| d.matches_id("fosi_sk02_35_low"))
+            .or_else(|| dacs.first())
+            .map(|d| d.id.clone())
+            .unwrap_or_else(|| "fosi_sk02_35_low".to_string());
+        let selected_headphone_id = headphones
+            .iter()
+            .find(|h| h.matches_id("sennheiser_hd550"))
+            .or_else(|| headphones.first())
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| "sennheiser_hd550".to_string());
         let mut ctrl = Self {
             backend_kind: kind,
             using_live_os_driver: false,
@@ -402,6 +417,15 @@ impl SystemAudioController {
                 "bitwig".to_string(),
                 "ardour".to_string(),
             ],
+            calibrations: Vec::new(),
+            pinned_headphone_ids: vec![
+                "sennheiser_hd550".to_string(),
+                "hifiman_he400se".to_string(),
+                "ath_m50x".to_string(),
+                "moondrop_aria2".to_string(),
+            ],
+            device_dac_bindings: HashMap::new(),
+            pink_noise_enabled: false,
             #[cfg(target_os = "linux")]
             linux_module_ids: Vec::new(),
         };
@@ -597,29 +621,101 @@ impl SystemAudioController {
     pub fn current_dac(&self) -> Option<&DacProfile> {
         self.dacs
             .iter()
-            .find(|d| d.id == self.selected_dac_id)
+            .find(|d| d.matches_id(&self.selected_dac_id))
             .or_else(|| self.dacs.first())
     }
 
     pub fn current_headphone(&self) -> Option<&HeadphoneProfile> {
         self.headphones
             .iter()
-            .find(|h| h.id == self.selected_headphone_id)
+            .find(|h| h.matches_id(&self.selected_headphone_id))
             .or_else(|| self.headphones.first())
+    }
+
+    pub fn active_chain_calibration(&self) -> Option<&CalibrationEntry> {
+        let dac_id = self.current_dac()?.id.as_str();
+        let hp_id = self.current_headphone()?.id.as_str();
+        self.calibrations
+            .iter()
+            .find(|c| c.dac_id == dac_id && c.headphone_id == hp_id)
     }
 
     pub fn current_spl_max_db(&self) -> f64 {
         let (Some(dac), Some(hp)) = (self.current_dac(), self.current_headphone()) else {
             return 111.78;
         };
-        compute_spl_max(
-            dac.v_max,
-            dac.z_out,
-            hp.impedance,
-            hp.sensitivity_value,
-            hp.sensitivity_unit == SensitivityUnit::DbPerMw,
-            hp.cal_offset,
+        let chain_offset = self
+            .active_chain_calibration()
+            .map(|c| c.offset_db)
+            .unwrap_or(0.0);
+        hp.spl_max_on(dac, chain_offset)
+    }
+
+    pub fn base_spl_max_db(&self) -> f64 {
+        let (Some(dac), Some(hp)) = (self.current_dac(), self.current_headphone()) else {
+            return 111.78;
+        };
+        hp.spl_max_on(dac, 0.0)
+    }
+
+    pub fn set_pink_noise(&mut self, enabled: bool) {
+        self.pink_noise_enabled = enabled;
+        self.dsp_engine.set_pink_noise(enabled, -14.0);
+    }
+
+    pub fn apply_guided_calibration(&mut self, ref_spl_dba: f64, mode: CalibrationMode) -> f64 {
+        let raw_pink_a = self.dsp_engine.telemetry().pink_noise_a_dbfs as f64;
+        let pink_a = if (-40.0..=-1.0).contains(&raw_pink_a) {
+            raw_pink_a
+        } else {
+            -16.2
+        };
+        let inferred = infer_spl_max_from_calibration(ref_spl_dba, pink_a, self.master_gain_db as f64);
+        let base_spl = self.base_spl_max_db();
+        let offset = (inferred - base_spl).clamp(-45.0, 24.0);
+        if let (Some(dac), Some(hp)) = (
+            self.current_dac().map(|d| d.id.clone()),
+            self.current_headphone().map(|h| h.id.clone()),
+        ) {
+            self.calibrations
+                .retain(|c| !(c.dac_id == dac && c.headphone_id == hp));
+            self.calibrations.push(CalibrationEntry {
+                dac_id: dac,
+                headphone_id: hp,
+                offset_db: offset,
+                mode,
+            });
+        }
+        self.sync_spl_to_dsp();
+        offset
+    }
+
+    pub fn clear_active_calibration(&mut self) {
+        if let (Some(dac), Some(hp)) = (
+            self.current_dac().map(|d| d.id.clone()),
+            self.current_headphone().map(|h| h.id.clone()),
+        ) {
+            self.calibrations
+                .retain(|c| !(c.dac_id == dac && c.headphone_id == hp));
+        }
+        self.sync_spl_to_dsp();
+    }
+
+    pub fn auto_match_dac_for_device(&mut self, device_uid: &str, device_name: &str, is_built_in: bool) -> Option<String> {
+        let matched = match_dac_for_device(
+            device_uid,
+            device_name,
+            is_built_in,
+            false,
+            None,
+            &self.device_dac_bindings,
+            &self.dacs,
         )
+        .map(|d| d.id.clone());
+        if let Some(ref dac_id) = matched {
+            self.select_dac(dac_id);
+        }
+        matched
     }
 
     pub fn sync_spl_to_dsp(&mut self) {
@@ -654,11 +750,11 @@ impl SystemAudioController {
     }
 
     pub fn select_dac(&mut self, id: &str) {
-        if self.dacs.iter().any(|d| d.id == id) {
+        if let Some(canon_id) = self.dacs.iter().find(|d| d.matches_id(id)).map(|d| d.id.clone()) {
             let old_spl = self.current_spl_max_db();
-            self.selected_dac_id = id.to_string();
+            self.selected_dac_id = canon_id;
             let new_spl = self.current_spl_max_db();
-            if self.spl_mode_enabled && new_spl > old_spl {
+            if self.spl_mode_enabled && new_spl > old_spl + 0.25 {
                 self.master_gain_db =
                     equal_spl_master_gain(self.master_gain_db as f64, old_spl, new_spl) as f32;
             }
@@ -667,9 +763,14 @@ impl SystemAudioController {
     }
 
     pub fn select_headphone(&mut self, id: &str) {
-        if self.headphones.iter().any(|h| h.id == id) {
+        if let Some(canon_id) = self
+            .headphones
+            .iter()
+            .find(|h| h.matches_id(id))
+            .map(|h| h.id.clone())
+        {
             let old_spl = self.current_spl_max_db();
-            self.selected_headphone_id = id.to_string();
+            self.selected_headphone_id = canon_id;
             let new_spl = self.current_spl_max_db();
             if self.spl_mode_enabled && new_spl > old_spl + 0.25 {
                 self.master_gain_db =
@@ -1840,7 +1941,7 @@ fn windows_query_app_streams() -> Vec<AppAudioStream> {
     apps
 }
 
-const CORE_VERSION_CSTR: &[u8] = b"2.1.1\0";
+const CORE_VERSION_CSTR: &[u8] = b"2.2.0\0";
 
 #[no_mangle]
 pub extern "C" fn am_core_version() -> *const c_char {
@@ -1867,7 +1968,7 @@ mod tests {
 
         unsafe {
             let ver = CStr::from_ptr(am_core_version()).to_str().unwrap();
-            assert_eq!(ver, "2.1.1");
+            assert_eq!(ver, "2.2.0");
 
             let name = CStr::from_ptr(am_platform_backend_name()).to_str().unwrap();
             assert_eq!(name, kind.name());

@@ -6,7 +6,8 @@ use eframe::egui::{
 };
 
 use audiomatrix_rust_core::{
-    vmax_from_power, AppAudioStream, DacProfile, DspPresetSpeaker, DspPresetTone, HeadphoneProfile,
+    fuzzy_search_headphones, infer_spl_max_from_calibration, vmax_from_power, AppAudioStream,
+    CalibrationMode, DacProfile, DspPresetSpeaker, DspPresetTone, HeadphoneProfile, HeadphoneType,
     SensitivityUnit, SystemAudioController,
 };
 
@@ -61,6 +62,12 @@ struct AudioMatrixDesktopApp {
     new_hp_sensitivity: f64,
     new_hp_cal: f64,
     show_unweighted_spl: bool,
+    hp_search_query: String,
+    dac_search_query: String,
+    show_calibration: bool,
+    cal_mode_exact: bool,
+    cal_ref_dba_text: String,
+    knob_tip_dismissed: bool,
     status_flash: Option<String>,
 }
 
@@ -85,6 +92,12 @@ impl AudioMatrixDesktopApp {
             new_hp_sensitivity: 106.0,
             new_hp_cal: 0.0,
             show_unweighted_spl: false,
+            hp_search_query: String::new(),
+            dac_search_query: String::new(),
+            show_calibration: false,
+            cal_mode_exact: true,
+            cal_ref_dba_text: "70.0".to_string(),
+            knob_tip_dismissed: false,
             status_flash: None,
         }
     }
@@ -167,6 +180,12 @@ impl AudioMatrixDesktopApp {
                     );
                     if resp.clicked() {
                         self.ctrl.select_output_device(&dev.id);
+                        let _ = self.ctrl.auto_match_dac_for_device(
+                            &dev.id,
+                            &dev.name,
+                            dev.transport == "Built-in",
+                        );
+                        self.knob_tip_dismissed = false;
                     }
                 });
 
@@ -281,6 +300,12 @@ impl AudioMatrixDesktopApp {
                     if Self::pill_button(ui, "Gear +", self.show_add_gear).clicked() {
                         self.show_add_gear = !self.show_add_gear;
                     }
+                    if Self::pill_button(ui, "Calibrate", self.show_calibration).clicked() {
+                        self.show_calibration = !self.show_calibration;
+                        if !self.show_calibration && self.ctrl.pink_noise_enabled {
+                            self.ctrl.set_pink_noise(false);
+                        }
+                    }
                     let mb_fill = if self.ctrl.mixing_bypass {
                         Color32::from_rgb(255, 159, 10)
                     } else {
@@ -308,6 +333,7 @@ impl AudioMatrixDesktopApp {
 
         let tel = self.ctrl.telemetry();
         let spl_max = self.ctrl.current_spl_max_db();
+        let target_spl = spl_max - 14.0 + self.ctrl.master_gain_db as f64;
         let live_val = if self.show_unweighted_spl {
             tel.short_term_unweighted
         } else {
@@ -327,6 +353,27 @@ impl AudioMatrixDesktopApp {
         };
 
         Self::card_frame().show(ui, |ui| {
+            if !self.knob_tip_dismissed {
+                if let Some(dac) = self.ctrl.current_dac().cloned() {
+                    if dac.has_physical_knob {
+                        ui.horizontal(|ui| {
+                            let tip = dac
+                                .knob_instruction
+                                .as_deref()
+                                .unwrap_or("Confirm physical gain & knob at Max or run Calibrate");
+                            ui.label(
+                                RichText::new(format!("{}: {}", dac.name, tip))
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(255, 159, 10)),
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.knob_tip_dismissed = true;
+                            }
+                        });
+                    }
+                }
+            }
+
             ui.horizontal(|ui| {
                 let unit = if self.show_unweighted_spl {
                     "dB SPL"
@@ -370,15 +417,22 @@ impl AudioMatrixDesktopApp {
                         {
                             self.ctrl.dsp_engine.set_dose_percent(0.0);
                         }
+                        if let Some(cal) = self.ctrl.active_chain_calibration() {
+                            let tag = match cal.mode {
+                                CalibrationMode::Exact => "Exact",
+                                CalibrationMode::Estimated => "Est.",
+                            };
+                            ui.label(
+                                RichText::new(tag)
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(52, 199, 89)),
+                            );
+                        }
                     });
                     ui.label(
-                        RichText::new(format!(
-                            "Max {:.1} | Ref {:.0}",
-                            spl_max,
-                            spl_max - 14.0 + self.ctrl.master_gain_db as f64
-                        ))
-                        .size(9.5)
-                        .weak(),
+                        RichText::new(format!("Max {:.1} | Target {:.0}", spl_max, target_spl))
+                            .size(9.5)
+                            .weak(),
                     );
                 });
                 if tel.limiter_gr_db < -0.1 {
@@ -393,6 +447,55 @@ impl AudioMatrixDesktopApp {
                 }
             });
 
+            if self.show_calibration {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.cal_mode_exact, true, "Meter Ref (Exact)");
+                    ui.selectable_value(&mut self.cal_mode_exact, false, "68 dBA Anchor");
+                    if self.ctrl.active_chain_calibration().is_some() && ui.small_button("Clear").clicked() {
+                        self.ctrl.clear_active_calibration();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let pn_label = if self.ctrl.pink_noise_enabled {
+                        "Stop Pink Noise"
+                    } else {
+                        "Play -14 dBFS Pink Noise"
+                    };
+                    if Self::pill_button(ui, pn_label, self.ctrl.pink_noise_enabled).clicked() {
+                        let next_pn = !self.ctrl.pink_noise_enabled;
+                        self.ctrl.set_pink_noise(next_pn);
+                    }
+                    if self.cal_mode_exact {
+                        ui.label(RichText::new("Ref dBA:").size(10.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.cal_ref_dba_text).desired_width(44.0));
+                    }
+                });
+                let ref_dba: f64 = if self.cal_mode_exact {
+                    self.cal_ref_dba_text.trim().parse().unwrap_or(70.0)
+                } else {
+                    68.0
+                };
+                let inferred = infer_spl_max_from_calibration(
+                    ref_dba,
+                    tel.pink_noise_a_dbfs as f64,
+                    self.ctrl.master_gain_db as f64,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Inferred SPLmax {:.1} dB", inferred)).size(10.0).weak());
+                    if ui.button(if self.cal_mode_exact { "Save Exact" } else { "Anchor 68 dBA" }).clicked() {
+                        let mode = if self.cal_mode_exact {
+                            CalibrationMode::Exact
+                        } else {
+                            CalibrationMode::Estimated
+                        };
+                        self.ctrl.apply_guided_calibration(ref_dba, mode);
+                        self.ctrl.set_pink_noise(false);
+                        self.show_calibration = false;
+                    }
+                });
+            }
+
             ui.add_space(4.0);
             let dac_name = self
                 .ctrl
@@ -406,9 +509,16 @@ impl AudioMatrixDesktopApp {
                     .selected_text(dac_name)
                     .width(230.0)
                     .show_ui(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dac_search_query)
+                                .hint_text("Search DACs..."),
+                        );
+                        let q = self.dac_search_query.to_lowercase();
                         for d in &self.ctrl.dacs {
-                            if ui.selectable_value(&mut sel_dac, d.id.clone(), &d.name).clicked() {
-                                break;
+                            if q.is_empty() || d.name.to_lowercase().contains(&q) || d.brand.to_lowercase().contains(&q) {
+                                if ui.selectable_value(&mut sel_dac, d.id.clone(), &d.name).clicked() {
+                                    break;
+                                }
                             }
                         }
                     });
@@ -420,22 +530,57 @@ impl AudioMatrixDesktopApp {
             let hp_name = self
                 .ctrl
                 .current_headphone()
-                .map(|h| h.name.clone())
+                .map(|h| format!("{} {}", h.brand, h.name).trim().to_string())
                 .unwrap_or_default();
             let mut sel_hp = self.ctrl.selected_headphone_id.clone();
+            let mut toggle_pin: Option<String> = None;
+            let pinned_snapshot = self.ctrl.pinned_headphone_ids.clone();
+            let filtered_hps: Vec<HeadphoneProfile> = {
+                let mut list: Vec<HeadphoneProfile> = fuzzy_search_headphones(&self.ctrl.headphones, &self.hp_search_query)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                list.sort_by(|a, b| {
+                    let ap = pinned_snapshot.contains(&a.id);
+                    let bp = pinned_snapshot.contains(&b.id);
+                    bp.cmp(&ap)
+                });
+                list.truncate(80);
+                list
+            };
             ui.horizontal(|ui| {
                 ui.label(RichText::new("HP").size(10.5).weak());
                 ComboBox::from_id_salt("spl_hp_combo")
                     .selected_text(hp_name)
                     .width(235.0)
                     .show_ui(ui, |ui| {
-                        for h in &self.ctrl.headphones {
-                            if ui.selectable_value(&mut sel_hp, h.id.clone(), &h.name).clicked() {
-                                break;
-                            }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.hp_search_query)
+                                .hint_text("Search 360+ headphones..."),
+                        );
+                        for h in &filtered_hps {
+                            let is_pin = pinned_snapshot.contains(&h.id);
+                            let label = if h.brand.is_empty() {
+                                format!("{} ({}Ω)", h.name, h.impedance.round() as i32)
+                            } else {
+                                format!("{} {} ({}Ω)", h.brand, h.name, h.impedance.round() as i32)
+                            };
+                            ui.horizontal(|ui| {
+                                if ui.small_button(if is_pin { "★" } else { "☆" }).clicked() {
+                                    toggle_pin = Some(h.id.clone());
+                                }
+                                ui.selectable_value(&mut sel_hp, h.id.clone(), label);
+                            });
                         }
                     });
             });
+            if let Some(pid) = toggle_pin {
+                if let Some(pos) = self.ctrl.pinned_headphone_ids.iter().position(|x| x == &pid) {
+                    self.ctrl.pinned_headphone_ids.remove(pos);
+                } else {
+                    self.ctrl.pinned_headphone_ids.push(pid);
+                }
+            }
             if sel_hp != self.ctrl.selected_headphone_id {
                 self.ctrl.select_headphone(&sel_hp);
             }
@@ -458,7 +603,10 @@ impl AudioMatrixDesktopApp {
                             let id = format!("hp_custom_{}", self.ctrl.headphones.len());
                             self.ctrl.headphones.push(HeadphoneProfile {
                                 id: id.clone(),
+                                brand: "Custom".to_string(),
                                 name: self.new_gear_name.trim().to_string(),
+                                aliases: Vec::new(),
+                                r#type: HeadphoneType::OpenBack,
                                 impedance: self.new_hp_impedance.max(1.0),
                                 sensitivity_unit: if self.new_hp_unit_mw {
                                     SensitivityUnit::DbPerMw
@@ -467,6 +615,7 @@ impl AudioMatrixDesktopApp {
                                 },
                                 sensitivity_value: self.new_hp_sensitivity,
                                 cal_offset: self.new_hp_cal,
+                                source: Some("custom".to_string()),
                             });
                             self.ctrl.select_headphone(&id);
                             self.new_gear_name.clear();
@@ -493,12 +642,12 @@ impl AudioMatrixDesktopApp {
                                 self.new_dac_vmax
                             };
                             let id = format!("dac_custom_{}", self.ctrl.dacs.len());
-                            self.ctrl.dacs.push(DacProfile {
-                                id: id.clone(),
-                                name: self.new_gear_name.trim().to_string(),
-                                v_max: vmax.max(0.05),
-                                z_out: self.new_dac_zout.max(0.0),
-                            });
+                            self.ctrl.dacs.push(DacProfile::simple(
+                                id.clone(),
+                                self.new_gear_name.trim().to_string(),
+                                vmax.max(0.05),
+                                self.new_dac_zout.max(0.0),
+                            ));
                             self.ctrl.select_dac(&id);
                             self.new_gear_name.clear();
                             self.show_add_gear = false;
@@ -528,13 +677,15 @@ impl AudioMatrixDesktopApp {
                 {
                     changed_spl = true;
                 }
-                ui.label(
-                    RichText::new(format!(
-                        "{}%",
-                        (self.ctrl.loudness_strength * 100.0).round() as i32
-                    ))
-                    .size(10.0),
-                );
+                let pct = (self.ctrl.loudness_strength * 100.0).round() as i32;
+                let iso_txt = if !self.ctrl.loudness_enabled || self.ctrl.mixing_bypass {
+                    format!("{}% · Off", pct)
+                } else if tel.loudness_bass_db > 0.15 {
+                    format!("{}% · +{:.1} dB", pct, tel.loudness_bass_db)
+                } else {
+                    format!("{}% · Flat", pct)
+                };
+                ui.label(RichText::new(iso_txt).size(10.0));
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Ceiling").size(10.5));
@@ -543,6 +694,15 @@ impl AudioMatrixDesktopApp {
                     .changed()
                 {
                     changed_spl = true;
+                }
+                if self.ctrl.spl_ceiling_db < target_spl + 12.0 {
+                    ui.label(
+                        RichText::new("!")
+                            .size(10.5)
+                            .strong()
+                            .color(Color32::from_rgb(255, 159, 10)),
+                    )
+                    .on_hover_text("Ceiling limits instantaneous peaks; leave 12–15 dB above average listening level to avoid compressing drum transients.");
                 }
                 ui.label(RichText::new("dB").size(10.0).weak());
             });
@@ -1086,7 +1246,7 @@ impl eframe::App for AudioMatrixDesktopApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Rust Core v2.1.1 ({})",
+                                    "Rust Core v2.2.0 ({})",
                                     self.ctrl.backend_kind.name()
                                 ))
                                 .size(10.0)

@@ -38,6 +38,10 @@ struct AudioMatrixControlCenterView: View {
     @State private var newHPUnit: SensitivityUnit = .dbPerVrms
     @State private var newHPSensitivity: Double = 106.0
     @State private var newHPCalOffset: Double = 0.0
+    @State private var showHeadphonePicker: Bool = false
+    @State private var hpSearchQuery: String = ""
+    @State private var showDACPicker: Bool = false
+    @State private var dacSearchQuery: String = ""
 
     private var physicalOutputs: [AudioDeviceInfo] {
         vm.physicalOutputDevices()
@@ -458,6 +462,17 @@ struct AudioMatrixControlCenterView: View {
                     }
                     .buttonStyle(.plain)
 
+                    Button(action: { CalibrationWizardWindowController.shared.open(vm: vm) }) {
+                        Text("Calibrate")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(vm.isCalibrationPinkNoiseActive ? Color.red.opacity(0.18) : Color.primary.opacity(0.06))
+                            .foregroundColor(vm.isCalibrationPinkNoiseActive ? .red : .secondary)
+                            .cornerRadius(4)
+                    }
+                    .buttonStyle(.plain)
+
                     Button(action: {
                         withAnimation(.easeInOut(duration: 0.12)) {
                             showAddGearForm.toggle()
@@ -488,9 +503,40 @@ struct AudioMatrixControlCenterView: View {
             .padding(.horizontal, 4)
 
             if vm.splConfig.enabled {
+                if let knob = vm.detectedKnobNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dial.medium")
+                            .font(.system(size: 10))
+                            .foregroundColor(.orange)
+                        Text("\(knob.dacName): confirm Gain & knob at Max")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Calibrate") {
+                            CalibrationWizardWindowController.shared.open(vm: vm)
+                        }
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                        .buttonStyle(.plain)
+                        Button(action: { vm.dismissDetectedKnobNotice() }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.orange.opacity(0.10))
+                    .cornerRadius(5)
+                }
+
                 let liveVal = vm.splUnweightedDisplay ? vm.telemetry.shortTermUnweighted : vm.telemetry.shortTermDBA
                 let peakVal = vm.splUnweightedDisplay ? vm.telemetry.fastPeakUnweighted : vm.telemetry.fastPeakDBA
                 let splColor: Color = liveVal >= 82.0 ? .red : (liveVal >= 75.0 ? .orange : .green)
+                let curDAC = vm.currentDAC()
+                let curHP = vm.currentHeadphone()
 
                 // Telemetry Meter Strip
                 HStack(spacing: 8) {
@@ -518,10 +564,28 @@ struct AudioMatrixControlCenterView: View {
                             }
                             .buttonStyle(.plain)
                             .help("Click to reset today's WHO dose")
+
+                            if let cal = vm.activeCalibrationEntry() {
+                                Text(cal.mode.badgeLabel)
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(.green)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.14))
+                                    .cornerRadius(3)
+                            }
                         }
-                        Text(String(format: "Max %.1f · Ref %.0f", vm.currentSPLMaxDB(), vm.telemetry.targetSPLDB))
-                            .font(.system(size: 9).monospacedDigit())
-                            .foregroundColor(.secondary)
+                        HStack(spacing: 5) {
+                            Text(String(format: "Max %.1f · Target %.0f", vm.currentSPLMaxDB(), vm.telemetry.targetSPLDB))
+                                .font(.system(size: 9).monospacedDigit())
+                                .foregroundColor(.secondary)
+                            if curDAC.impedanceVoltageTiers != nil {
+                                let effV = curDAC.effectiveVMax(forImpedance: curHP.impedance)
+                                Text(String(format: "%.2fV", effV))
+                                    .font(.system(size: 8.5, weight: .medium).monospacedDigit())
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
                     }
 
                     Spacer()
@@ -541,23 +605,33 @@ struct AudioMatrixControlCenterView: View {
                 .background(Color.primary.opacity(0.04))
                 .cornerRadius(7)
 
-                // Gear Selectors
+                // Search-to-Select Gear Pickers
                 VStack(spacing: 4) {
                     HStack(spacing: 6) {
                         Text("DAC")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.secondary)
                             .frame(width: 58, alignment: .leading)
-                        Picker("", selection: Binding(
-                            get: { vm.splConfig.selectedDACId },
-                            set: { vm.selectDAC(id: $0) }
-                        )) {
-                            ForEach(vm.gearLibrary.dacs) { dac in
-                                Text(dac.name).tag(dac.id)
+                        Button(action: { showDACPicker.toggle() }) {
+                            HStack {
+                                Text(curDAC.name)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
                             }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.05))
+                            .cornerRadius(5)
                         }
-                        .labelsHidden()
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showDACPicker, arrowEdge: .trailing) {
+                            dacSearchPopover
+                        }
                     }
 
                     HStack(spacing: 6) {
@@ -565,16 +639,29 @@ struct AudioMatrixControlCenterView: View {
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.secondary)
                             .frame(width: 58, alignment: .leading)
-                        Picker("", selection: Binding(
-                            get: { vm.splConfig.selectedHeadphoneId },
-                            set: { vm.selectHeadphone(id: $0) }
-                        )) {
-                            ForEach(vm.gearLibrary.headphones) { hp in
-                                Text(hp.name).tag(hp.id)
+                        Button(action: { showHeadphonePicker.toggle() }) {
+                            HStack {
+                                Text(curHP.displayName)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(Int(curHP.impedance.rounded()))Ω")
+                                    .font(.system(size: 9.5).monospacedDigit())
+                                    .foregroundColor(.secondary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.secondary)
                             }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.primary.opacity(0.05))
+                            .cornerRadius(5)
                         }
-                        .labelsHidden()
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
+                        .popover(isPresented: $showHeadphonePicker, arrowEdge: .trailing) {
+                            headphoneSearchPopover
+                        }
                     }
                 }
 
@@ -684,7 +771,7 @@ struct AudioMatrixControlCenterView: View {
 
                 // ISO 226 & Ceiling Controls
                 VStack(spacing: 5) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Toggle(isOn: Binding(
                             get: { vm.splConfig.loudnessEnabled },
                             set: { vm.setLoudnessEnabled($0) }
@@ -706,10 +793,20 @@ struct AudioMatrixControlCenterView: View {
                         .controlSize(.mini)
                         .disabled(!vm.splConfig.loudnessEnabled || vm.splConfig.mixingBypass)
 
-                        Text("\(Int((vm.splConfig.loudnessStrength * 100).rounded()))%")
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundColor(.secondary)
-                            .frame(width: 34, alignment: .trailing)
+                        let pct = Int((vm.splConfig.loudnessStrength * 100).rounded())
+                        let isoLabel: String = {
+                            if !vm.splConfig.loudnessEnabled || vm.splConfig.mixingBypass {
+                                return "\(pct)% · Off"
+                            } else if vm.telemetry.loudnessBassDB > 0.15 {
+                                return String(format: "%d%% · +%.1f dB", pct, vm.telemetry.loudnessBassDB)
+                            } else {
+                                return "\(pct)% · Flat"
+                            }
+                        }()
+                        Text(isoLabel)
+                            .font(.system(size: 9.5).monospacedDigit())
+                            .foregroundColor(vm.telemetry.loudnessBassDB > 0.15 && !vm.splConfig.mixingBypass ? .accentColor : .secondary)
+                            .frame(width: 78, alignment: .trailing)
                     }
 
                     HStack(spacing: 8) {
@@ -726,6 +823,14 @@ struct AudioMatrixControlCenterView: View {
                             step: 1.0
                         )
                         .controlSize(.mini)
+
+                        if vm.splConfig.ceilingDB < Double(vm.telemetry.targetSPLDB) + 12.0 {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.orange)
+                                .help("Ceiling limits instantaneous peaks; leave 12–15 dB above average listening level to avoid compressing drum transients.")
+                        }
+
                         Text("\(Int(vm.splConfig.ceilingDB.rounded())) dB")
                             .font(.system(size: 10).monospacedDigit())
                             .foregroundColor(.secondary)
@@ -776,10 +881,161 @@ struct AudioMatrixControlCenterView: View {
                         .labelsHidden()
                         .controlSize(.mini)
                     }
+
+                    HStack(spacing: 6) {
+                        Toggle(isOn: Binding(
+                            get: { vm.splConfig.volumeKeyInterceptEnabled },
+                            set: { vm.setVolumeKeyInterceptEnabled($0) }
+                        )) {
+                            Text("Volume Keys")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+
+                        if vm.splConfig.volumeKeyInterceptEnabled {
+                            Button(action: {
+                                vm.setVolumeKeyStepDB(vm.splConfig.volumeKeyStepDB < 0.8 ? 1.0 : 0.5)
+                            }) {
+                                Text(String(format: "%.1f dB", vm.splConfig.volumeKeyStepDB))
+                                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.primary.opacity(0.07))
+                                    .cornerRadius(4)
+                            }
+                            .buttonStyle(.plain)
+
+                            if !vm.accessibilityTrusted {
+                                Button("Grant Access") {
+                                    vm.openAccessibilitySettings()
+                                }
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Spacer()
+
+                        Button(action: { vm.checkAndUpdateGearDBFromGitHub() }) {
+                            Text(vm.dbUpdateStatus ?? "Update DB")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 4)
             }
         }
+    }
+
+    private var dacSearchPopover: some View {
+        let q = dacSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let list = q.isEmpty ? vm.gearLibrary.dacs : vm.gearLibrary.dacs.filter {
+            $0.name.lowercased().contains(q) || $0.brand.lowercased().contains(q)
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Search \(vm.gearLibrary.dacs.count) DACs / Interfaces...", text: $dacSearchQuery)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(list) { dac in
+                        let selected = dac.id == vm.currentDAC().id
+                        Button(action: {
+                            vm.selectDAC(id: dac.id)
+                            showDACPicker = false
+                        }) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dac.name)
+                                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                    Text(String(format: "%.2f Vrms · Zout %.1fΩ", dac.vMax, dac.zOut))
+                                        .font(.system(size: 9.5).monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundColor(.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+                            .cornerRadius(4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(height: 240)
+        }
+        .padding(10)
+        .frame(width: 290)
+    }
+
+    private var headphoneSearchPopover: some View {
+        let results = vm.filteredHeadphones(query: hpSearchQuery)
+        let pinnedSet = Set(vm.gearOverlay.pinnedHeadphoneIDs)
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Search \(vm.gearLibrary.headphones.count) headphones / IEMs...", text: $hpSearchQuery)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(results.prefix(80)) { hp in
+                        let selected = hp.id == vm.currentHeadphone().id
+                        let isPinned = pinnedSet.contains(hp.id)
+                        HStack(spacing: 6) {
+                            Button(action: { vm.togglePinnedHeadphone(hp.id) }) {
+                                Image(systemName: isPinned ? "star.fill" : "star")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(isPinned ? .yellow : .secondary.opacity(0.5))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: {
+                                vm.selectHeadphone(id: hp.id)
+                                showHeadphonePicker = false
+                            }) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(hp.displayName)
+                                            .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(String(format: "%.0fΩ · %.1f %@", hp.impedance, hp.sensitivityValue, hp.sensitivityUnit.rawValue))
+                                            .font(.system(size: 9.5).monospacedDigit())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    Spacer()
+                                    if selected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
+                        .cornerRadius(4)
+                    }
+                }
+            }
+            .frame(height: 280)
+        }
+        .padding(10)
+        .frame(width: 300)
     }
 
     // MARK: - Built-in Sound Fine-Tuning Sub-Menu

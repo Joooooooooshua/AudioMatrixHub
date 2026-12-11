@@ -1,4 +1,20 @@
+use std::collections::HashMap;
 use std::f64::consts::PI;
+
+pub const EMBEDDED_DACS_JSON: &str = include_str!("../../gear-db/dacs_db.json");
+pub const EMBEDDED_HEADPHONES_JSON: &str = include_str!("../../gear-db/headphones_db.json");
+const EMBEDDED_DACS_CSTR: &str = concat!(include_str!("../../gear-db/dacs_db.json"), "\0");
+const EMBEDDED_HPS_CSTR: &str = concat!(include_str!("../../gear-db/headphones_db.json"), "\0");
+
+#[no_mangle]
+pub extern "C" fn am_gear_embedded_dacs_json() -> *const std::os::raw::c_char {
+    EMBEDDED_DACS_CSTR.as_ptr() as *const std::os::raw::c_char
+}
+
+#[no_mangle]
+pub extern "C" fn am_gear_embedded_headphones_json() -> *const std::os::raw::c_char {
+    EMBEDDED_HPS_CSTR.as_ptr() as *const std::os::raw::c_char
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -11,6 +27,8 @@ pub struct AmSplTelemetry {
     pub dose_percent: f64,
     pub spl_max_db: f32,
     pub target_spl_db: f32,
+    pub loudness_bass_db: f32,
+    pub pink_noise_a_dbfs: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,82 +37,689 @@ pub enum SensitivityUnit {
     DbPerMw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeadphoneType {
+    #[default]
+    OpenBack,
+    ClosedBack,
+    Iem,
+    OnEar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpedanceVoltageTier {
+    pub min_ohms: f64,
+    pub max_ohms: f64,
+    pub v_max: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DacMatchRule {
+    pub is_built_in: Option<bool>,
+    pub macbook_pro_high_z: Option<bool>,
+    pub usb_ids: Vec<String>,
+    pub usb_vid: Option<String>,
+    pub usb_pid: Option<String>,
+    pub name_regex: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DacProfile {
     pub id: String,
+    pub brand: String,
     pub name: String,
+    pub aliases: Vec<String>,
+    pub r#match: Option<DacMatchRule>,
+    pub has_physical_knob: bool,
+    pub knob_instruction: Option<String>,
     pub v_max: f64,
     pub z_out: f64,
+    pub impedance_voltage_tiers: Option<Vec<ImpedanceVoltageTier>>,
+}
+
+impl DacProfile {
+    pub fn simple(id: impl Into<String>, name: impl Into<String>, v_max: f64, z_out: f64) -> Self {
+        Self {
+            id: id.into(),
+            brand: String::new(),
+            name: name.into(),
+            aliases: Vec::new(),
+            r#match: None,
+            has_physical_knob: false,
+            knob_instruction: None,
+            v_max,
+            z_out,
+            impedance_voltage_tiers: None,
+        }
+    }
+
+    /// Selects impedance-aware DAC voltage if `impedanceVoltageTiers` is defined (e.g. MacBook Pro 2021+).
+    pub fn effective_v_max(&self, z_hp: f64) -> f64 {
+        if let Some(tiers) = &self.impedance_voltage_tiers {
+            for t in tiers {
+                if z_hp >= t.min_ohms && z_hp <= t.max_ohms {
+                    return t.v_max.max(0.01);
+                }
+            }
+        }
+        self.v_max.max(0.01)
+    }
+
+    pub fn matches_id(&self, query_id: &str) -> bool {
+        self.id == query_id || self.aliases.iter().any(|a| a == query_id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadphoneProfile {
     pub id: String,
+    pub brand: String,
     pub name: String,
+    pub aliases: Vec<String>,
+    pub r#type: HeadphoneType,
     pub impedance: f64,
     pub sensitivity_unit: SensitivityUnit,
     pub sensitivity_value: f64,
     pub cal_offset: f64,
+    pub source: Option<String>,
+}
+
+impl HeadphoneProfile {
+    pub fn matches_id(&self, query_id: &str) -> bool {
+        self.id == query_id || self.aliases.iter().any(|a| a == query_id)
+    }
+
+    pub fn spl_max_on(&self, dac: &DacProfile, chain_cal_offset: f64) -> f64 {
+        let eff_v = dac.effective_v_max(self.impedance);
+        compute_spl_max(
+            eff_v,
+            dac.z_out,
+            self.impedance,
+            self.sensitivity_value,
+            self.sensitivity_unit == SensitivityUnit::DbPerMw,
+            self.cal_offset + chain_cal_offset,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationMode {
+    Exact,
+    Estimated,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationEntry {
+    pub dac_id: String,
+    pub headphone_id: String,
+    pub offset_db: f64,
+    pub mode: CalibrationMode,
+}
+
+mod mini_json {
+    #[derive(Debug)]
+    pub enum Val {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<Val>),
+        Obj(Vec<(String, Val)>),
+    }
+
+    impl Val {
+        pub fn get(&self, key: &str) -> Option<&Val> {
+            match self {
+                Val::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Val::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Val::Num(n) => Some(*n),
+                _ => None,
+            }
+        }
+        pub fn as_bool(&self) -> Option<bool> {
+            match self {
+                Val::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+        pub fn as_arr(&self) -> Option<&[Val]> {
+            match self {
+                Val::Arr(a) => Some(a.as_slice()),
+                _ => None,
+            }
+        }
+    }
+
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+                self.i += 1;
+            }
+        }
+        fn parse_val(&mut self) -> Result<Val, ()> {
+            self.skip_ws();
+            if self.i >= self.b.len() {
+                return Err(());
+            }
+            match self.b[self.i] {
+                b'{' => self.parse_obj(),
+                b'[' => self.parse_arr(),
+                b'"' => self.parse_str().map(Val::Str),
+                b't' if self.b[self.i..].starts_with(b"true") => {
+                    self.i += 4;
+                    Ok(Val::Bool(true))
+                }
+                b'f' if self.b[self.i..].starts_with(b"false") => {
+                    self.i += 5;
+                    Ok(Val::Bool(false))
+                }
+                b'n' if self.b[self.i..].starts_with(b"null") => {
+                    self.i += 4;
+                    Ok(Val::Null)
+                }
+                b'-' | b'0'..=b'9' => self.parse_num(),
+                _ => Err(()),
+            }
+        }
+        fn parse_str(&mut self) -> Result<String, ()> {
+            if self.b[self.i] != b'"' {
+                return Err(());
+            }
+            self.i += 1;
+            let mut out = String::new();
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                if c == b'"' {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                if c == b'\\' {
+                    self.i += 1;
+                    if self.i >= self.b.len() {
+                        return Err(());
+                    }
+                    let esc = self.b[self.i];
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' if self.i + 4 <= self.b.len() => {
+                            let hex = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|_| ())?;
+                            let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                            self.i += 4;
+                        }
+                        other => out.push(other as char),
+                    }
+                } else {
+                    let start = self.i;
+                    while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
+                        self.i += 1;
+                    }
+                    let chunk = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?;
+                    out.push_str(chunk);
+                }
+            }
+            Err(())
+        }
+        fn parse_num(&mut self) -> Result<Val, ()> {
+            let start = self.i;
+            if self.b[self.i] == b'-' {
+                self.i += 1;
+            }
+            while self.i < self.b.len()
+                && (self.b[self.i].is_ascii_digit()
+                    || matches!(self.b[self.i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                self.i += 1;
+            }
+            let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?;
+            let n: f64 = s.parse().map_err(|_| ())?;
+            Ok(Val::Num(n))
+        }
+        fn parse_arr(&mut self) -> Result<Val, ()> {
+            self.i += 1;
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b']' {
+                    self.i += 1;
+                    return Ok(Val::Arr(items));
+                }
+                items.push(self.parse_val()?);
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b',' {
+                    self.i += 1;
+                } else if self.i < self.b.len() && self.b[self.i] == b']' {
+                    self.i += 1;
+                    return Ok(Val::Arr(items));
+                } else {
+                    return Err(());
+                }
+            }
+        }
+        fn parse_obj(&mut self) -> Result<Val, ()> {
+            self.i += 1;
+            let mut entries = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b'}' {
+                    self.i += 1;
+                    return Ok(Val::Obj(entries));
+                }
+                let k = self.parse_str()?;
+                self.skip_ws();
+                if self.i >= self.b.len() || self.b[self.i] != b':' {
+                    return Err(());
+                }
+                self.i += 1;
+                let v = self.parse_val()?;
+                entries.push((k, v));
+                self.skip_ws();
+                if self.i < self.b.len() && self.b[self.i] == b',' {
+                    self.i += 1;
+                } else if self.i < self.b.len() && self.b[self.i] == b'}' {
+                    self.i += 1;
+                    return Ok(Val::Obj(entries));
+                } else {
+                    return Err(());
+                }
+            }
+        }
+    }
+
+    pub fn parse(src: &str) -> Option<Val> {
+        Parser { b: src.as_bytes(), i: 0 }.parse_val().ok()
+    }
+}
+
+pub fn parse_dacs_json(src: &str) -> Vec<DacProfile> {
+    let Some(root) = mini_json::parse(src) else {
+        return default_dac_presets();
+    };
+    let Some(arr) = root.get("dacs").and_then(|v| v.as_arr()) else {
+        return default_dac_presets();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let v_max = item.get("vMax").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let z_out = item.get("zOut").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let brand = item
+            .get("brand")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let aliases = item
+            .get("aliases")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let has_physical_knob = item
+            .get("hasPhysicalKnob")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let knob_instruction = item
+            .get("knobInstruction")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let r#match = item.get("match").map(|m| DacMatchRule {
+            is_built_in: m.get("isBuiltIn").and_then(|v| v.as_bool()),
+            macbook_pro_high_z: m.get("macBookProHighZ").and_then(|v| v.as_bool()),
+            usb_ids: m
+                .get("usbIds")
+                .and_then(|v| v.as_arr())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            usb_vid: m.get("usbVid").and_then(|v| v.as_str()).map(String::from),
+            usb_pid: m.get("usbPid").and_then(|v| v.as_str()).map(String::from),
+            name_regex: m.get("nameRegex").and_then(|v| v.as_str()).map(String::from),
+        });
+        let impedance_voltage_tiers = item
+            .get("impedanceVoltageTiers")
+            .and_then(|v| v.as_arr())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| {
+                        Some(ImpedanceVoltageTier {
+                            min_ohms: t.get("minOhms")?.as_f64()?,
+                            max_ohms: t.get("maxOhms")?.as_f64()?,
+                            v_max: t.get("vMax")?.as_f64()?,
+                        })
+                    })
+                    .collect()
+            });
+        out.push(DacProfile {
+            id: id.to_string(),
+            brand,
+            name: name.to_string(),
+            aliases,
+            r#match,
+            has_physical_knob,
+            knob_instruction,
+            v_max,
+            z_out,
+            impedance_voltage_tiers,
+        });
+    }
+    if out.is_empty() {
+        default_dac_presets()
+    } else {
+        out
+    }
+}
+
+pub fn parse_headphones_json(src: &str) -> Vec<HeadphoneProfile> {
+    let Some(root) = mini_json::parse(src) else {
+        return default_headphone_presets();
+    };
+    let Some(arr) = root.get("headphones").and_then(|v| v.as_arr()) else {
+        return default_headphone_presets();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let impedance = item.get("impedance").and_then(|v| v.as_f64()).unwrap_or(32.0);
+        let sens_unit = match item.get("sensitivityUnit").and_then(|v| v.as_str()) {
+            Some("dB/mW") | Some("DbPerMw") => SensitivityUnit::DbPerMw,
+            _ => SensitivityUnit::DbPerVrms,
+        };
+        let sens_val = item
+            .get("sensitivityValue")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(105.0);
+        let hp_type = match item.get("type").and_then(|v| v.as_str()) {
+            Some("closed-back") => HeadphoneType::ClosedBack,
+            Some("iem") => HeadphoneType::Iem,
+            Some("on-ear") => HeadphoneType::OnEar,
+            _ => HeadphoneType::OpenBack,
+        };
+        out.push(HeadphoneProfile {
+            id: id.to_string(),
+            brand: item.get("brand").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            name: name.to_string(),
+            aliases: item
+                .get("aliases")
+                .and_then(|v| v.as_arr())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+            r#type: hp_type,
+            impedance,
+            sensitivity_unit: sens_unit,
+            sensitivity_value: sens_val,
+            cal_offset: item.get("calOffset").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            source: item.get("source").and_then(|v| v.as_str()).map(String::from),
+        });
+    }
+    if out.is_empty() {
+        default_headphone_presets()
+    } else {
+        out
+    }
+}
+
+pub fn load_embedded_dacs() -> Vec<DacProfile> {
+    parse_dacs_json(EMBEDDED_DACS_JSON)
+}
+
+pub fn load_embedded_headphones() -> Vec<HeadphoneProfile> {
+    parse_headphones_json(EMBEDDED_HEADPHONES_JSON)
 }
 
 pub fn default_dac_presets() -> Vec<DacProfile> {
     vec![
-        DacProfile {
-            id: "sk02_35_low".to_string(),
-            name: "Fosi SK02 (3.5mm Low Gain Max)".to_string(),
-            v_max: 1.80,
-            z_out: 0.5,
-        },
-        DacProfile {
-            id: "sk02_35_high".to_string(),
-            name: "Fosi SK02 (3.5mm High Gain Max)".to_string(),
-            v_max: 3.00,
-            z_out: 0.5,
-        },
-        DacProfile {
-            id: "sk02_44_low".to_string(),
-            name: "Fosi SK02 (4.4mm Low Gain Max)".to_string(),
-            v_max: 3.35,
-            z_out: 1.0,
-        },
+        DacProfile::simple("fosi_sk02_35_low", "Fosi SK02 (3.5mm Low Gain Max)", 1.80, 0.5),
+        DacProfile::simple("fosi_sk02_35_high", "Fosi SK02 (3.5mm High Gain Max)", 3.00, 0.5),
+        DacProfile::simple("fosi_sk02_44_low", "Fosi SK02 (4.4mm Low Gain Max)", 3.35, 1.0),
     ]
 }
 
 pub fn default_headphone_presets() -> Vec<HeadphoneProfile> {
     vec![
         HeadphoneProfile {
-            id: "hd550".to_string(),
-            name: "Sennheiser HD 550".to_string(),
+            id: "sennheiser_hd550".to_string(),
+            brand: "Sennheiser".to_string(),
+            name: "HD 550".to_string(),
+            aliases: vec!["hd550".to_string()],
+            r#type: HeadphoneType::OpenBack,
             impedance: 150.0,
             sensitivity_unit: SensitivityUnit::DbPerVrms,
             sensitivity_value: 106.7,
             cal_offset: 0.0,
+            source: Some("manufacturer".to_string()),
         },
         HeadphoneProfile {
-            id: "he400se".to_string(),
-            name: "HiFiMAN HE400se".to_string(),
+            id: "hifiman_he400se".to_string(),
+            brand: "HiFiMAN".to_string(),
+            name: "HE400se".to_string(),
+            aliases: vec!["he400se".to_string()],
+            r#type: HeadphoneType::OpenBack,
             impedance: 32.0,
             sensitivity_unit: SensitivityUnit::DbPerMw,
             sensitivity_value: 91.0,
             cal_offset: 0.0,
+            source: Some("manufacturer".to_string()),
         },
         HeadphoneProfile {
-            id: "m50x".to_string(),
-            name: "Audio-Technica ATH-M50x".to_string(),
+            id: "ath_m50x".to_string(),
+            brand: "Audio-Technica".to_string(),
+            name: "ATH-M50x".to_string(),
+            aliases: vec!["m50x".to_string()],
+            r#type: HeadphoneType::ClosedBack,
             impedance: 38.0,
             sensitivity_unit: SensitivityUnit::DbPerMw,
             sensitivity_value: 99.0,
             cal_offset: 0.0,
+            source: Some("manufacturer".to_string()),
         },
         HeadphoneProfile {
-            id: "aria2".to_string(),
-            name: "Moondrop Aria 2".to_string(),
+            id: "moondrop_aria2".to_string(),
+            brand: "Moondrop".to_string(),
+            name: "Aria 2".to_string(),
+            aliases: vec!["aria2".to_string()],
+            r#type: HeadphoneType::Iem,
             impedance: 33.0,
             sensitivity_unit: SensitivityUnit::DbPerVrms,
             sensitivity_value: 122.0,
             cal_offset: 0.0,
+            source: Some("manufacturer".to_string()),
         },
     ]
+}
+
+fn match_name_branch(branch: &str, name_low: &str) -> bool {
+    let mut b = branch.trim();
+    if b.is_empty() {
+        return false;
+    }
+    b = b.trim_start_matches("(?i)");
+    // Expand simple wildcards / whitespace tokens for lightweight cross-platform matching
+    let normalized = b
+        .replace("\\s*", " ")
+        .replace("\\.", ".")
+        .replace("\\b", "")
+        .replace("(solo|2i2)", "2i2")
+        .replace("m[24]", "m2")
+        .replace("[12]", "1")
+        .replace("adi-?2", "adi-2")
+        .to_lowercase();
+    let parts: Vec<&str> = normalized.split(".*").filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    for p in parts {
+        let p_clean = p.trim_matches(|c| c == '(' || c == ')');
+        if p_clean.is_empty() {
+            continue;
+        }
+        if let Some(found) = name_low[pos..].find(p_clean) {
+            pos += found + p_clean.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn match_dac_name(pattern: &str, candidate: &str) -> bool {
+    let name_low = candidate.to_lowercase();
+    let p = pattern.trim_start_matches("(?i)");
+    let p_unwrapped = if p.starts_with('(') && p.ends_with(')') && !p[1..p.len() - 1].contains('(') {
+        &p[1..p.len() - 1]
+    } else {
+        p
+    };
+    for branch in p_unwrapped.split('|') {
+        if match_name_branch(branch, &name_low) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Auto-matches an OS output device against user bindings -> USB VID:PID -> built-in/nameRegex rules.
+pub fn match_dac_for_device<'a>(
+    device_uid: &str,
+    device_name: &str,
+    is_built_in: bool,
+    is_macbook_pro_high_z: bool,
+    usb_vid_pid: Option<&str>,
+    user_bindings: &HashMap<String, String>,
+    dacs: &'a [DacProfile],
+) -> Option<&'a DacProfile> {
+    if let Some(bound_id) = user_bindings.get(device_uid) {
+        if let Some(d) = dacs.iter().find(|d| d.matches_id(bound_id)) {
+            return Some(d);
+        }
+    }
+
+    if let Some(vid_pid) = usb_vid_pid {
+        let vp_low = vid_pid.to_lowercase();
+        for dac in dacs {
+            if let Some(rule) = &dac.r#match {
+                if rule.usb_ids.iter().any(|u| u.to_lowercase() == vp_low) {
+                    return Some(dac);
+                }
+                if let (Some(v), Some(p)) = (&rule.usb_vid, &rule.usb_pid) {
+                    if format!("{}:{}", v.to_lowercase(), p.to_lowercase()) == vp_low {
+                        return Some(dac);
+                    }
+                }
+            }
+        }
+    }
+
+    if is_built_in {
+        for dac in dacs {
+            if let Some(rule) = &dac.r#match {
+                if rule.is_built_in == Some(true)
+                    && rule.macbook_pro_high_z.unwrap_or(false) == is_macbook_pro_high_z
+                {
+                    return Some(dac);
+                }
+            }
+        }
+    }
+
+    for dac in dacs {
+        if let Some(rule) = &dac.r#match {
+            if rule.is_built_in == Some(true) && !is_built_in {
+                continue;
+            }
+            if let Some(regex) = &rule.name_regex {
+                if match_dac_name(regex, device_name) {
+                    return Some(dac);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn fuzzy_search_headphones<'a>(
+    headphones: &'a [HeadphoneProfile],
+    query: &str,
+) -> Vec<&'a HeadphoneProfile> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return headphones.iter().collect();
+    }
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(i32, &HeadphoneProfile)> = headphones
+        .iter()
+        .filter_map(|hp| {
+            let full = format!("{} {}", hp.brand, hp.name).to_lowercase();
+            let compact: String = full.chars().filter(|c| c.is_alphanumeric()).collect();
+            let q_compact: String = q.chars().filter(|c| c.is_alphanumeric()).collect();
+            if !tokens.iter().all(|t| full.contains(t) || compact.contains(t))
+                && (q_compact.is_empty() || !compact.contains(&q_compact))
+            {
+                return None;
+            }
+            let score = if full == q || compact == q_compact {
+                100
+            } else if hp.name.to_lowercase().starts_with(&q) || full.starts_with(&q) {
+                80
+            } else {
+                50
+            };
+            Some((score, hp))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().map(|(_, hp)| hp).collect()
+}
+
+/// Solves full-scale SPL_max from reference SPL measurement:
+/// SPL_max,inferred = SPL_ref - L_pink_A_AES17 - MasterGain_dB
+#[inline]
+pub fn infer_spl_max_from_calibration(
+    ref_spl_dba: f64,
+    pink_a_dbfs_aes17: f64,
+    master_gain_db: f64,
+) -> f64 {
+    (ref_spl_dba - pink_a_dbfs_aes17 - master_gain_db).clamp(60.0, 160.0)
+}
+
+#[no_mangle]
+pub extern "C" fn am_spl_infer_max_from_calibration(
+    ref_spl_dba: f64,
+    pink_a_dbfs_aes17: f64,
+    master_gain_db: f64,
+) -> f64 {
+    infer_spl_max_from_calibration(ref_spl_dba, pink_a_dbfs_aes17, master_gain_db)
 }
 
 #[inline]
@@ -518,6 +1143,8 @@ impl SplMeter {
             dose_percent: self.dose_percent,
             spl_max_db: spl_max_db as f32,
             target_spl_db,
+            loudness_bass_db: 0.0,
+            pink_noise_a_dbfs: -16.2,
         }
     }
 }
@@ -717,6 +1344,123 @@ impl SlowCasualAgc {
     }
 }
 
+// MARK: - Calibrated Stereo Pink Noise Reference Generator (Zero-Allocation)
+
+pub struct PinkNoiseGenerator {
+    enabled: bool,
+    target_dbfs_aes17: f64,
+    rng_l: u64,
+    rng_r: u64,
+    b_l: [f64; 7],
+    b_r: [f64; 7],
+    fade_gain: f64,
+    fade_step: f64,
+    sample_rate: f64,
+    a_filter: AWeightingFilter,
+    measured_a_ms: f64,
+    measured_raw_ms: f64,
+    pub last_a_dbfs: f64,
+}
+
+impl PinkNoiseGenerator {
+    const KELLET_UNITY_RMS_SCALE: f64 = 0.0952;
+
+    pub fn new(sample_rate: f64) -> Self {
+        let sr = sample_rate.max(8_000.0);
+        Self {
+            enabled: false,
+            target_dbfs_aes17: -14.0,
+            rng_l: 0x9E37_79B9_7F4A_7C15,
+            rng_r: 0xBF58_476D_1CE4_E5B9,
+            b_l: [0.0; 7],
+            b_r: [0.0; 7],
+            fade_gain: 0.0,
+            fade_step: 1.0 / (0.040 * sr),
+            sample_rate: sr,
+            a_filter: AWeightingFilter::new(sr),
+            measured_a_ms: 0.015,
+            measured_raw_ms: 0.020,
+            last_a_dbfs: -16.2,
+        }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        let sr = sample_rate.max(8_000.0);
+        if (sr - self.sample_rate).abs() > 1.0 {
+            self.sample_rate = sr;
+            self.fade_step = 1.0 / (0.040 * sr);
+            self.a_filter = AWeightingFilter::new(sr);
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, target_dbfs_aes17: f32) {
+        self.enabled = enabled;
+        self.target_dbfs_aes17 = (target_dbfs_aes17 as f64).clamp(-40.0, -3.0);
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled || self.fade_gain > 1e-4
+    }
+
+    #[inline(always)]
+    fn next_white(state: &mut u64) -> f64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        let z = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        unit * 2.0 - 1.0
+    }
+
+    #[inline(always)]
+    fn kellet_step(b: &mut [f64; 7], w: f64) -> f64 {
+        b[0] = 0.99886 * b[0] + w * 0.0555179;
+        b[1] = 0.99332 * b[1] + w * 0.0750759;
+        b[2] = 0.96900 * b[2] + w * 0.1538520;
+        b[3] = 0.86650 * b[3] + w * 0.3104856;
+        b[4] = 0.55000 * b[4] + w * 0.5329522;
+        b[5] = -0.7616 * b[5] - w * 0.0168980;
+        let pink = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362;
+        b[6] = w * 0.115926;
+        pink * Self::KELLET_UNITY_RMS_SCALE
+    }
+
+    pub fn process_stereo_interleaved(&mut self, samples: &mut [f32], frame_count: usize) {
+        let desired_rms = std::f64::consts::FRAC_1_SQRT_2 * 10.0f64.powf(self.target_dbfs_aes17 / 20.0);
+        // Self-normalizing gain tracks raw pink noise RMS so spectral density & RMS stay exact across any sample rate
+        let norm = (desired_rms / self.measured_raw_ms.sqrt().max(0.05)).clamp(0.1, 4.0);
+        let ema = (-1.0 / (0.25 * self.sample_rate)).exp();
+        let ema1 = 1.0 - ema;
+
+        for f in 0..frame_count {
+            if self.enabled {
+                self.fade_gain = (self.fade_gain + self.fade_step).min(1.0);
+            } else {
+                self.fade_gain = (self.fade_gain - self.fade_step).max(0.0);
+            }
+
+            let raw_l = Self::kellet_step(&mut self.b_l, Self::next_white(&mut self.rng_l));
+            let raw_r = Self::kellet_step(&mut self.b_r, Self::next_white(&mut self.rng_r));
+            self.measured_raw_ms = ema * self.measured_raw_ms + ema1 * (0.5 * (raw_l * raw_l + raw_r * raw_r));
+
+            let cal_l = (raw_l * norm).clamp(-0.98, 0.98);
+            let cal_r = (raw_r * norm).clamp(-0.98, 0.98);
+            let (al, ar) = self.a_filter.process_stereo(cal_l, cal_r);
+            self.measured_a_ms = ema * self.measured_a_ms + ema1 * (0.5 * (al * al + ar * ar));
+
+            let out_g = self.fade_gain;
+            let idx = f * 2;
+            samples[idx] = (cal_l * out_g) as f32;
+            samples[idx + 1] = (cal_r * out_g) as f32;
+        }
+
+        let a_rms = self.measured_a_ms.sqrt().max(1e-12);
+        self.last_a_dbfs = 20.0 * a_rms.log10() + 3.0103;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +1593,71 @@ mod tests {
         let d80 = m80.dose_percent - prev80;
         let d83 = m83.dose_percent - prev83;
         assert!((d83 / d80 - 2.0).abs() < 0.15, "WHO 3 dB rule ratio: d83/d80 = {}", d83 / d80);
+    }
+
+    #[test]
+    fn test_embedded_gear_db_mbp_tiers_auto_match_and_calibration() {
+        let dacs = load_embedded_dacs();
+        let hps = load_embedded_headphones();
+        assert!(dacs.len() >= 30, "Expected >= 30 embedded DACs, got {}", dacs.len());
+        assert!(hps.len() >= 200, "Expected >= 200 embedded Headphones, got {}", hps.len());
+
+        // Legacy alias compatibility
+        let mbp = dacs.iter().find(|d| d.id == "apple_mbp_2021_35").unwrap();
+        let hd550 = hps.iter().find(|h| h.matches_id("hd550")).unwrap();
+        let aria2 = hps.iter().find(|h| h.matches_id("aria2")).unwrap();
+        assert_eq!(mbp.effective_v_max(aria2.impedance), 1.25);
+        assert_eq!(mbp.effective_v_max(hd550.impedance), 3.00);
+
+        // Auto-match priority: VID:PID over nameRegex, user binding overrides all
+        let empty = HashMap::new();
+        let matched_sk02 = match_dac_for_device(
+            "usb-sk02",
+            "Unknown USB Audio",
+            false,
+            false,
+            Some("0x152a:0x889b"),
+            &empty,
+            &dacs,
+        )
+        .unwrap();
+        assert_eq!(matched_sk02.id, "fosi_sk02_35_low");
+
+        let mut bindings = HashMap::new();
+        bindings.insert("usb-sk02".to_string(), "fosi_sk02_44_low".to_string());
+        let bound_sk02 = match_dac_for_device(
+            "usb-sk02",
+            "Fosi Audio SK02",
+            false,
+            false,
+            Some("0x152a:0x889b"),
+            &bindings,
+            &dacs,
+        )
+        .unwrap();
+        assert_eq!(bound_sk02.id, "fosi_sk02_44_low");
+
+        // Pink noise AES17 level & guided calibration round-trip (< 0.1 dB error)
+        let mut gen = PinkNoiseGenerator::new(48_000.0);
+        gen.set_enabled(true, -14.0);
+        let mut block = vec![0.0f32; 48_000 * 2];
+        for _ in 0..4 {
+            gen.process_stereo_interleaved(&mut block, 48_000);
+        }
+        assert!(
+            gen.last_a_dbfs > -19.0 && gen.last_a_dbfs < -13.0,
+            "Unexpected pink noise A-weighted AES17 level: {}",
+            gen.last_a_dbfs
+        );
+        let true_spl_max = 99.4;
+        let master_db = -12.0;
+        let measured_ref_dba = true_spl_max + gen.last_a_dbfs + master_db;
+        let inferred = infer_spl_max_from_calibration(measured_ref_dba, gen.last_a_dbfs, master_db);
+        assert!(
+            (inferred - true_spl_max).abs() < 0.05,
+            "Calibration round-trip error too large: {} vs {}",
+            inferred,
+            true_spl_max
+        );
     }
 }

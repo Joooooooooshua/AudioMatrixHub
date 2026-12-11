@@ -22,6 +22,9 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Validate Gear Database Schemas
+        run: python3 scripts/validate_gear_db.py
+
       - name: Test Rust Core (PipeWire driver + DSP + RingBuffer)
         run: cargo test --release --manifest-path rust-core/Cargo.toml
 
@@ -37,13 +40,13 @@ jobs:
           cp rust-desktop/target/release/audiomatrix-desktop rust-desktop/target/release/audiomatrix-pc scripts/install-linux.sh README.md README.zh-CN.md LICENSE dist/linux/
           chmod +x dist/linux/install-linux.sh
           bash dist/linux/install-linux.sh
-          tar -czf AudioMatrixHub-v2.1.1-Linux-x64.tar.gz -C dist/linux .
+          tar -czf AudioMatrixHub-v2.2.0-Linux-x64.tar.gz -C dist/linux .
 
       - name: Upload Linux Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AudioMatrixHub-v2.1.1-Linux-x64
-          path: AudioMatrixHub-v2.1.1-Linux-x64.tar.gz
+          name: AudioMatrixHub-v2.2.0-Linux-x64
+          path: AudioMatrixHub-v2.2.0-Linux-x64.tar.gz
 
   windows-x64:
     name: Windows (WASAPI + Rust eframe GUI)
@@ -73,13 +76,13 @@ jobs:
           Copy-Item rust-desktop\target\release\audiomatrix-pc.exe dist\win\
           Copy-Item scripts\Install-AudioMatrixHub.bat, scripts\install.ps1, README.md, README.zh-CN.md, LICENSE dist\win\
           powershell -NoProfile -ExecutionPolicy Bypass -File dist\win\install.ps1
-          Compress-Archive -Path dist\win\* -DestinationPath AudioMatrixHub-v2.1.1-Windows-x64.zip -Force
+          Compress-Archive -Path dist\win\* -DestinationPath AudioMatrixHub-v2.2.0-Windows-x64.zip -Force
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AudioMatrixHub-v2.1.1-Windows-x64
-          path: AudioMatrixHub-v2.1.1-Windows-x64.zip
+          name: AudioMatrixHub-v2.2.0-Windows-x64
+          path: AudioMatrixHub-v2.2.0-Windows-x64.zip
 
   macos-arm64:
     name: macOS (CoreAudio + SwiftUI FFI & Rust Desktop)

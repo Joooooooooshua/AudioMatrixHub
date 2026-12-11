@@ -311,6 +311,7 @@ public final class NativeAudioPipeline {
         }
 
         coreAudio.setSampleRate(primaryDev.id, rate: 48000.0)
+        coreAudio.setPrimarySampleRateListener(deviceID: primaryDev.id)
         let queriedRate = coreAudio.getSampleRate(primaryDev.id)
         let actualSampleRate = queriedRate >= 8000.0 ? queriedRate : (primaryDev.sampleRate >= 8000.0 ? primaryDev.sampleRate : 48000.0)
         dspEngine.setSampleRate(actualSampleRate)
@@ -421,6 +422,7 @@ public final class NativeAudioPipeline {
     }
 
     private func stopGlobalPipelineLocked() {
+        CoreAudioManager.shared.setPrimarySampleRateListener(deviceID: nil)
         os_unfair_lock_lock(&primaryAppSnapshotLock)
         primaryAppRoutesSnapshot = []
         os_unfair_lock_unlock(&primaryAppSnapshotLock)
